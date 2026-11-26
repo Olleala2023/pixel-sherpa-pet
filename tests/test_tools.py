@@ -3,7 +3,14 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta, ToolCallPart
+from pydantic_ai.messages import (
+    FunctionToolCallEvent,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ToolCallPart,
+)
 
 from brain import tools
 from brain.config import _toml_str, load_config, save_settings
@@ -114,7 +121,7 @@ def test_clipboard_open_gives_up(monkeypatch):
 
 def test_tools_registered():
     names = {t.name for t in tools.TOOLS}
-    assert names == {"now", "calc", "set_reminder", "read_clipboard"}
+    assert names == {"now", "calc", "set_reminder", "read_clipboard", "find_files"}
 
 
 # ---------- llm.ask: поток и напоминания ----------
@@ -138,11 +145,17 @@ class _Result:
 class StreamingAgent:
     """Отдаёт события как настоящий агент: начало текста, куски, вызов инструмента (его в поток не пускаем)."""
 
-    async def run(self, question, message_history=None, deps=None, event_stream_handler=None):
+    def __init__(self):
+        self.limits = None
+
+    async def run(self, question, message_history=None, deps=None, event_stream_handler=None,
+                  usage_limits=None):
+        self.limits = usage_limits
         deps.actions.append({"type": "reminder", "in_s": 60, "text": "x"})
         if event_stream_handler:
             async def events():
                 yield PartStartEvent(index=0, part=ToolCallPart(tool_name="now", args="{}"))
+                yield FunctionToolCallEvent(part=ToolCallPart(tool_name="find_files", args="{}"))
                 yield PartStartEvent(index=0, part=TextPart(content="Привет"))
                 yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=", мир"))
             await event_stream_handler(None, events())
@@ -154,7 +167,8 @@ def llm(cfg, monkeypatch):
     from brain.llm import Llm
 
     m = Llm(cfg)
-    monkeypatch.setattr(m, "_get_agent", lambda: StreamingAgent())
+    m.fake_agent = StreamingAgent()
+    monkeypatch.setattr(m, "_get_agent", lambda: m.fake_agent)
     monkeypatch.setattr(m, "_price_cost", lambda a, b: None)
     return m
 
@@ -164,6 +178,16 @@ async def test_ask_streams_text_only(llm):
     a = await llm.ask("q", [], on_delta=got.append)
     assert got == ["Привет", ", мир"] and a.text == "Привет, мир"
     assert a.actions == [{"type": "reminder", "in_s": 60, "text": "x"}]
+
+
+async def test_ask_reports_tool_calls_and_limits(llm):
+    from brain.llm import MAX_REQUESTS, MAX_TOOL_CALLS
+
+    tools_seen = []
+    await llm.ask("q", [], on_tool=tools_seen.append)  # без on_delta текст в поток не нужен — и не падаем
+    assert tools_seen == ["find_files"]
+    lim = llm.fake_agent.limits
+    assert lim.request_limit == MAX_REQUESTS and lim.tool_calls_limit == MAX_TOOL_CALLS
 
 
 async def test_ask_without_stream(llm):
@@ -226,6 +250,26 @@ def test_ask_stream_ok(client, llm_calls):
     assert last["done"] is True and last["answer"] == "абвгд" and last["session_id"] == "s" and last["turn"] == 1
     assert last["actions"] == []
     assert client.get("/history").json()[0]["status"] == "ok"
+
+
+def test_ask_stream_tool_lines_and_history(client, llm_calls):
+    from tests.conftest import make_answer
+
+    a = make_answer(text="нашёл")
+    a.tools = ["find_files", "calc"]
+    llm_calls["answer"] = a
+    lines = stream_lines(client.post("/ask/stream", json={"question": "найди отчёт"}))
+    assert [x["tool"] for x in lines if "tool" in x] == ["find_files", "calc"]
+    assert lines[-1]["tools"] == ["find_files", "calc"]
+    assert client.get("/history").json()[0]["tools"] == "find_files, calc"
+
+
+def test_ask_usage_limit_message(client, llm_calls):
+    from pydantic_ai.exceptions import UsageLimitExceeded
+
+    llm_calls["ask_exc"] = UsageLimitExceeded("tool_calls_limit")
+    r = client.post("/ask", json={"question": "q"})
+    assert r.status_code == 502 and "слишком много шагов" in r.json()["message"]
 
 
 def test_ask_stream_error_line(client, llm_calls):

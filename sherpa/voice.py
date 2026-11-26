@@ -25,6 +25,18 @@ BRAIN_CONFIG = PROJECT_DIR / "brain" / "config.toml"
 SR = 16000
 MAX_REC_S = 60
 FONT = ("Segoe UI", 10)
+# что пишет пёс, пока нейронка зовёт инструмент (имена — brain/tools.py)
+TOOL_LABELS = {
+    "now": "Смотрю на часы…",
+    "calc": "Считаю…",
+    "set_reminder": "Ставлю напоминание…",
+    "read_clipboard": "Смотрю в буфер обмена…",
+    "find_files": "Ищу файлы…",
+}
+
+
+def tool_label(name: str) -> str:
+    return TOOL_LABELS.get(name, f"Работаю: {name}…")
 
 
 def brain_url() -> str:
@@ -112,8 +124,9 @@ class BrainClient:
     def listen_finish(self, lid: str, pcm: bytes) -> dict:
         return self._req(f"/listen/{lid}/finish", pcm, "application/octet-stream", timeout=120)
 
-    def ask_stream(self, payload: dict, on_delta) -> dict:
-        """Как ask, но куски ответа приходят в on_delta(текст) по мере генерации (вызывается в фоновом потоке).
+    def ask_stream(self, payload: dict, on_delta, on_tool=None) -> dict:
+        """Как ask, но куски ответа приходят в on_delta(текст) по мере генерации (вызывается в фоновом потоке),
+        а имя инструмента, который зовёт нейронка, — в on_tool(имя).
         Мозг старой версии без /ask/stream — обычный ask одним куском."""
         self.ensure_running()
         req = urllib.request.Request(self.url + "/ask/stream", data=json.dumps(payload).encode("utf-8"),
@@ -135,6 +148,9 @@ class BrainClient:
                 item = json.loads(raw)
                 if "delta" in item:
                     on_delta(item["delta"])
+                elif "tool" in item:
+                    if on_tool:
+                        on_tool(item["tool"])
                 elif "error" in item:
                     raise BrainError(item["error"], item.get("message", "Ошибка мозга"))
                 elif item.get("done"):

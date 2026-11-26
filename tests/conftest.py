@@ -78,8 +78,11 @@ def llm_calls(monkeypatch):
     state = {"ask_calls": [], "check_calls": [], "ask_exc": None,
              "check_res": {"model_ok": True, "key_ok": True}, "answer": make_answer()}
 
-    async def fake_ask(self, question, history_jsons, on_delta=None):
+    async def fake_ask(self, question, history_jsons, on_delta=None, on_tool=None):
         state["ask_calls"].append((question, list(history_jsons)))
+        if on_tool:
+            for name in state["answer"].tools:
+                on_tool(name)
         if on_delta:  # поток: ответ двумя кусками (до ошибки — тоже, как у настоящей нейронки)
             text = state["answer"].text
             on_delta(text[: len(text) // 2])

@@ -248,7 +248,7 @@ def create_app(cfg: Config) -> FastAPI:
             "method": r.method,
         }
 
-    async def ask_core(body: AskIn, on_delta=None) -> dict:
+    async def ask_core(body: AskIn, on_delta=None, on_tool=None) -> dict:
         """Общая часть /ask и /ask/stream: лимит, история, нейронка, запись в базу. Ошибки — ApiError."""
         brain.touch()
         question = body.question.strip()
@@ -276,7 +276,7 @@ def create_app(cfg: Config) -> FastAPI:
         history = brain.db.session_messages(session_id, cfg.max_dialog_pairs)
         prompt, attached = with_attachment(question, body.attachment)
         try:
-            a = await brain.llm.ask(prompt, history, on_delta=on_delta)
+            a = await brain.llm.ask(prompt, history, on_delta=on_delta, on_tool=on_tool)
         except llm_mod.NoApiKey:
             brain.db.insert(**base, status="error", error="no_api_key")
             raise ApiError(500, "no_api_key", "Нет ключа API — открой настройки (шестерёнка в окне Шерпы) и вставь ключ OpenRouter.")
@@ -284,7 +284,9 @@ def create_app(cfg: Config) -> FastAPI:
             log.exception("ошибка нейронки")
             brain.db.insert(**base, status="error", error=f"{type(e).__name__}: {e}"[:500])
             name = type(e).__name__
-            if name == "OutputTokenLimitExceeded":
+            if name == "UsageLimitExceeded":
+                msg = "Нейронка сделала слишком много шагов и остановилась — спроси проще или по частям."
+            elif name == "OutputTokenLimitExceeded":
                 msg = f"Ответ не влез в {cfg.max_answer_tokens} токенов — спроси уже или подними max_answer_tokens."
             elif "Connection" in name or "Timeout" in name:
                 msg = "Нет связи с OpenRouter — проверь интернет."
@@ -301,6 +303,7 @@ def create_app(cfg: Config) -> FastAPI:
             cost_usd=a.cost_usd,
             llm_ms=a.llm_ms,
             messages_json=a.messages_json,
+            tools=", ".join(a.tools) or None,
         )
         brain.db.insert(**base, status="ok")
         brain.touch()
@@ -314,6 +317,7 @@ def create_app(cfg: Config) -> FastAPI:
             "cost_usd": a.cost_usd,
             "llm_ms": a.llm_ms,
             "actions": a.actions,
+            "tools": a.tools,
             "attachment_chars": attached,  # старый мозг поле не знает — пёс по отсутствию поймёт, что его надо перезапустить
         }
 
@@ -323,13 +327,15 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.post("/ask/stream")
     async def ask_stream(body: AskIn):
-        """Ответ по мере генерации: строки JSON (NDJSON). {"delta": "..."} — кусок текста;
+        """Ответ по мере генерации: строки JSON (NDJSON). {"delta": "..."} — кусок текста; {"tool": "имя"} —
+        нейронка зовёт инструмент;
         последняя строка — {"done": true, ...поля как у /ask} или {"error": код, "message": текст}."""
         q: asyncio.Queue = asyncio.Queue()
 
         async def run() -> None:
             try:
-                res = await ask_core(body, on_delta=lambda t: q.put_nowait({"delta": t}))
+                res = await ask_core(body, on_delta=lambda t: q.put_nowait({"delta": t}),
+                                     on_tool=lambda n: q.put_nowait({"tool": n}))
                 q.put_nowait({"done": True, **res})
             except ApiError as e:
                 q.put_nowait({"error": e.code, "message": e.message})

@@ -16,7 +16,7 @@ import tkinter as tk
 from PIL import Image, ImageDraw, ImageTk
 
 from .markdown_view import MdStyle, parse
-from .voice import MAX_REC_S, BrainClient, LiveUpload, Recorder, _Worker, err_text
+from .voice import MAX_REC_S, BrainClient, LiveUpload, Recorder, _Worker, err_text, tool_label
 from .voice_ui import C, I_CLOSE, I_COPY, I_MIC, ICONS, SS, UI, UI_SB, _rgb, _shrink
 
 MAX_W = 320        # ширина текста ответа, px
@@ -417,8 +417,15 @@ class Bubble(tk.Toplevel):
             payload["attachment"] = attach
         self.partial = ""
         self.streaming = True
-        self.worker.run(lambda: self.client.ask_stream(payload, lambda t: self.worker.post(self._on_delta, t)),
+        self.worker.run(lambda: self.client.ask_stream(payload, lambda t: self.worker.post(self._on_delta, t),
+                                                       lambda n: self.worker.post(self._on_tool, n)),
                         self._on_answer, self._error)
+
+    def _on_tool(self, name: str) -> None:
+        """Нейронка зовёт инструмент — пишем, чем занята («Ищу файлы…»), пока не пошёл текст ответа."""
+        if self.streaming and self.mode == "busy":
+            self.status.config(text=tool_label(name))
+            self._layout()
 
     # --- ответ по мере генерации: текст копится, облачко перерисовывается не чаще раза в 0,15 с ---
     def _on_delta(self, t: str) -> None:

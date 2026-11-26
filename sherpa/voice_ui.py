@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from .markdown_view import MdStyle, parse, plain
 from .sprites import H, W, draw_chibi_frame
-from .voice import MAX_REC_S, BrainClient, LiveUpload, Recorder, _Worker, err_text
+from .voice import MAX_REC_S, BrainClient, LiveUpload, Recorder, _Worker, err_text, tool_label
 
 # Палитра из sprites.py: контур K, корпус w, фирменный голубой b/B, свечение o
 C = {
@@ -703,8 +703,14 @@ class VoiceWindow(CardWindow):
         self.set_busy(True)
         self.set_subtitle("Думаю…")
         self.partial, self.streamed, self.flush_job = "", False, None
-        self.worker.run(lambda: self.client.ask_stream(payload, lambda t: self.worker.post(self._on_delta, t)),
+        self.worker.run(lambda: self.client.ask_stream(payload, lambda t: self.worker.post(self._on_delta, t),
+                                                       lambda n: self.worker.post(self._on_tool, n)),
                         self._on_answer, self._on_error)
+
+    def _on_tool(self, name: str) -> None:
+        """Нейронка зовёт инструмент — подзаголовок «Ищу файлы…», пока не пошёл текст ответа."""
+        if self.busy and not self.streamed:
+            self.set_subtitle(tool_label(name))
 
     # --- ответ по мере генерации: пузырь перерисовывается не чаще раза в 0,15 с ---
     def _on_delta(self, t: str) -> None:
@@ -943,7 +949,8 @@ class DetailWindow(CardWindow):
             (f"токены {r.get('tokens_in')} → {r.get('tokens_out')} · "
              f"{'$%.5f' % cost if isinstance(cost, (int, float)) else '$—'} · распознавание {r.get('stt_ms')} мс · "
              f"нейронка {r.get('llm_ms')} мс\nсессия {r.get('session_id')}, ход {r.get('turn')} · "
-             f"аудио {r.get('audio_file') or '—'} · статус {r.get('status')}", "meta"),
+             f"аудио {r.get('audio_file') or '—'} · статус {r.get('status')}\n"
+             f"инструменты: {r.get('tools') or '—'}", "meta"),
         ]
         for text, tag in parts:
             if tag == "md":  # ответ нейронки — с Markdown

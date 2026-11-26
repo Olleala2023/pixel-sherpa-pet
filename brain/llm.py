@@ -11,15 +11,18 @@ from dataclasses import dataclass, field
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
+    FunctionToolCallEvent,
     ModelMessagesTypeAdapter,
     ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
     TextPartDelta,
+    ToolCallPart,
 )
 from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
+from pydantic_ai.usage import UsageLimits
 
 from . import keystore, tools
 from .config import Config
@@ -27,6 +30,9 @@ from .config import Config
 log = logging.getLogger("brain.llm")
 PRICES_URL = "https://openrouter.ai/api/v1/models"
 KEY_URL = "https://openrouter.ai/api/v1/key"
+# Предел шагов на один вопрос: инструменты (поиск и т.п.) не должны зациклиться и съесть дневной лимит.
+MAX_REQUESTS = 6     # обращений к модели
+MAX_TOOL_CALLS = 8   # вызовов инструментов
 
 
 class NoApiKey(Exception):
@@ -43,6 +49,7 @@ class Answer:
     llm_ms: int
     messages_json: str
     actions: list[dict] = field(default_factory=list)  # что сделать псу: напоминания (tools.set_reminder)
+    tools: list[str] = field(default_factory=list)  # какие инструменты звала нейронка, по порядку
 
 
 class Llm:
@@ -113,8 +120,10 @@ class Llm:
             return None
 
     async def ask(self, question: str, history_jsons: list[str],
-                  on_delta: Callable[[str], None] | None = None) -> Answer:
-        """Вопрос нейронке. on_delta — получает куски текста ответа по мере генерации (для живого вывода)."""
+                  on_delta: Callable[[str], None] | None = None,
+                  on_tool: Callable[[str], None] | None = None) -> Answer:
+        """Вопрос нейронке. on_delta — получает куски текста ответа по мере генерации (для живого вывода),
+        on_tool — имя инструмента, который нейронка сейчас зовёт (пёс пишет «ищу файлы…»)."""
         agent = self._get_agent()
         history = []
         for j in history_jsons:
@@ -124,21 +133,25 @@ class Llm:
         async def stream(_ctx, events) -> None:
             async for ev in events:
                 if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart) and ev.part.content:
-                    on_delta(ev.part.content)
+                    if on_delta:
+                        on_delta(ev.part.content)
                 elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
-                    on_delta(ev.delta.content_delta)
+                    if on_delta:
+                        on_delta(ev.delta.content_delta)
+                elif isinstance(ev, FunctionToolCallEvent) and on_tool:
+                    on_tool(ev.part.tool_name)
 
         t0 = time.perf_counter()
-        result = await agent.run(question, message_history=history or None, deps=deps,
-                                 event_stream_handler=stream if on_delta else None)
+        limits = UsageLimits(request_limit=MAX_REQUESTS, tool_calls_limit=MAX_TOOL_CALLS)
+        result = await agent.run(question, message_history=history or None, deps=deps, usage_limits=limits,
+                                 event_stream_handler=stream if (on_delta or on_tool) else None)
         llm_ms = int((time.perf_counter() - t0) * 1000)
         usage = result.usage  # в pydantic-ai 2.x — свойство (проверено на 2.68.0 в brain/spike.py)
         tin, tout = int(usage.input_tokens or 0), int(usage.output_tokens or 0)
-        costs = [
-            m.provider_details.get("cost")
-            for m in result.new_messages()
-            if isinstance(m, ModelResponse) and m.provider_details
-        ]
+        new = result.new_messages()
+        costs = [m.provider_details.get("cost") for m in new if isinstance(m, ModelResponse) and m.provider_details]
+        called = [p.tool_name for m in new if isinstance(m, ModelResponse) for p in m.parts
+                  if isinstance(p, ToolCallPart)]
         costs = [float(c) for c in costs if c is not None]
         cost = sum(costs) if costs else self._price_cost(tin, tout)
         return Answer(
@@ -150,4 +163,5 @@ class Llm:
             llm_ms=llm_ms,
             messages_json=result.new_messages_json().decode("utf-8"),
             actions=deps.actions,
+            tools=called,
         )

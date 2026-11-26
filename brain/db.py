@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS requests (
   llm_ms         INTEGER,
   status         TEXT    NOT NULL,
   error          TEXT,
-  messages_json  TEXT
+  messages_json  TEXT,
+  tools          TEXT                       -- инструменты, которые звала нейронка: «now, calc»
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS requests_created ON requests(created_at);
@@ -34,8 +35,10 @@ CREATE INDEX IF NOT EXISTS requests_session ON requests(session_id, turn);
 
 PUBLIC_COLS = (
     "id, created_at, session_id, turn, source, audio_file, audio_sec, transcript_raw, question, answer, "
-    "model, tokens_in, tokens_out, cost_usd, stt_ms, llm_ms, status, error"
+    "model, tokens_in, tokens_out, cost_usd, stt_ms, llm_ms, status, error, tools"
 )
+# колонки, добавленные позже: база старой версии получает их при открытии
+LATER_COLS = {"tools": "TEXT"}
 
 
 class Db:
@@ -43,6 +46,10 @@ class Db:
         self.conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(requests)")}
+        for col, typ in LATER_COLS.items():
+            if col not in have:
+                self.conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {typ}")
 
     def insert(self, **row) -> int:
         row.setdefault("created_at", datetime.now().isoformat(timespec="seconds"))
