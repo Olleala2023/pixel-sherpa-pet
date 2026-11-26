@@ -28,6 +28,8 @@ TAIL_H = 12
 TAIL_W = 18
 FOOT_H = 24
 SESSION_TTL = 600  # через 10 мин тишины следующий вопрос — новая тема
+I_PASTE = ""  # Segoe MDL2: «вставить» — приложить текст из буфера обмена
+CLIP_TRIES = 3  # буфер бывает занят другой программой доли секунды
 I_OPEN = ""  # Segoe MDL2: «открыть в новом окне»
 
 
@@ -81,6 +83,8 @@ class Bubble(tk.Toplevel):
         self.action_btn = None
         self.live = None  # LiveUpload текущей записи
         self.live_text = ""
+        self.attach: str | None = None  # текст из буфера, приложенный к текущему вопросу
+        self.attach_lost = False  # мозг старой версии не принял вложение
         self.hide_job = None
         self.hover = False
         self.mode = "idle"  # listen / busy / answer / error
@@ -104,6 +108,7 @@ class Bubble(tk.Toplevel):
         self._icon(self.foot, I_OPEN, "В окне", self.to_window).pack(side="left", padx=(4, 0))
         self._icon(self.foot, I_CLOSE, None, self.hide).pack(side="right")
         self.close_btn = self._icon(self, I_CLOSE, None, self.cancel)
+        self.clip_btn = self._icon(self, I_PASTE, "Приложить скопированный текст", self.toggle_attach)
 
         self.bind("<Enter>", lambda e: self._hover(True))
         self.bind("<Leave>", lambda e: self._hover(False))
@@ -129,6 +134,7 @@ class Bubble(tk.Toplevel):
             lbl = tk.Label(box, text=text, bg=C["card"], fg=C["muted"], font=(UI, 8), cursor="hand2")
             lbl.pack(side="left", padx=(3, 4))
             parts.append(lbl)
+            box.label = lbl  # подпись можно поменять (кнопка «Буфер»)
 
         def hover(on):
             for p in parts:
@@ -153,7 +159,7 @@ class Bubble(tk.Toplevel):
         """Раскладывает содержимое под текущий режим и перерисовывает облачко."""
         cv = self.canvas
         cv.delete("content")
-        for w in (self.text, self.q_lbl, self.status, self.hint, self.foot, self.close_btn):
+        for w in (self.text, self.q_lbl, self.status, self.hint, self.foot, self.close_btn, self.clip_btn):
             w.place_forget()
         y = PAD
         if self.mode == "answer":
@@ -161,7 +167,10 @@ class Bubble(tk.Toplevel):
             self.update_idletasks()  # короткий ответ: облачко не уже строки кнопок
             tw = max(MIN_W, self.foot.winfo_reqwidth() - 8, min(MAX_W, self.style.natural_width(spans)))
             q = self.turns[-1][0] if self.turns else ""
-            self.q_lbl.config(text=f"«{q}»" if len(q) <= 70 else f"«{q[:68]}…»", wraplength=tw)
+            q = f"«{q}»" if len(q) <= 70 else f"«{q[:68]}…»"
+            if self.attach_lost:
+                q += "\nТекст из буфера не дошёл: мозг старый — меню → «Перезапустить мозг»"
+            self.q_lbl.config(text=q, wraplength=tw)
             self.style.insert(self.meter, spans)
             th = min(MAX_TEXT_H, self._height(tw))
             self.style.insert(self.text, spans)
@@ -186,6 +195,11 @@ class Bubble(tk.Toplevel):
             if self.hint.cget("text"):
                 cv.create_window(PAD, y + 2, window=self.hint, anchor="nw", width=tw, tags="content")
                 y += self.hint.winfo_reqheight() + 2
+            if self.mode == "listen":  # во время записи можно приложить скопированный текст
+                y += 4
+                cv.create_window(PAD - 4, y, window=self.clip_btn, anchor="nw", tags="content")
+                self.update_idletasks()
+                y += self.clip_btn.winfo_reqheight()
             if self.action_btn is not None:  # кнопка уведомления («Обновить»)
                 y += 6
                 cv.create_window(PAD - 4, y, window=self.action_btn, anchor="nw", tags="content")
@@ -291,7 +305,8 @@ class Bubble(tk.Toplevel):
         else:
             self.start_record()
 
-    def start_record(self) -> None:
+    def start_record(self, attach: bool = False) -> None:
+        """attach — сразу приложить текст из буфера (пункт меню «Спросить про скопированное»)."""
         if time.monotonic() - self.last_at > SESSION_TTL:
             self.session_id, self.turns = None, []
         try:
@@ -301,11 +316,44 @@ class Bubble(tk.Toplevel):
             return
         self._pose("look")
         self.live_text = ""
+        self.attach = None
+        self._set_clip_label("Приложить скопированный текст")
         self._show("listen", "● Слушаю · 0:00", "щёлкни по мне — готово")
         self.status.config(fg=C["red"])
+        if attach:
+            self.toggle_attach()
         # звук уходит мозгу по ходу записи: он просыпается, грузит модель и распознаёт фразы между паузами
         self.live = LiveUpload(self.client, self.rec, lambda t: self.worker.post(self._on_live_text, t))
         self._tick()
+
+    # --- текст из буфера обмена: приложить к вопросу явно, не надеясь, что нейронка сама позовёт буфер ---
+    def _set_clip_label(self, text: str) -> None:
+        self.clip_btn.label.config(text=text)
+
+    def read_clipboard(self) -> str | None:
+        """Текст из буфера через Tk (он берёт CF_UNICODETEXT). None — пусто, не текст или буфер занят."""
+        for i in range(CLIP_TRIES):
+            try:
+                text = self.clipboard_get()
+                return text if text.strip() else None
+            except tk.TclError:
+                if i < CLIP_TRIES - 1:
+                    time.sleep(0.03)
+        return None
+
+    def toggle_attach(self) -> None:
+        if self.mode != "listen":
+            return
+        if self.attach:
+            self.attach = None
+            self._set_clip_label("Приложить скопированный текст")
+        else:
+            self.attach = self.read_clipboard()
+            if self.attach:
+                self._set_clip_label(f"Приложено {len(self.attach):,} зн. · убрать".replace(",", " "))
+            else:
+                self._set_clip_label("Буфер пуст — скопируй текст и нажми ещё раз")
+        self._layout()
 
     def _on_live_text(self, text: str) -> None:
         """Мозг распознал очередную фразу — показываем, что уже понято (хвост, если длинно)."""
@@ -357,11 +405,16 @@ class Bubble(tk.Toplevel):
 
     def _ask(self, question: str, meta: dict | None = None) -> None:
         self.busy = True
-        self.turns.append((question, ""))
+        attach, self.attach = self.attach, None
+        self.attach_lost = False
+        shown = f"{question}  [+ буфер, {len(attach)} зн.]" if attach else question
+        self.turns.append((shown, ""))
         self._pose("think")
-        q = question if len(question) <= 90 else question[:88] + "…"
+        q = shown if len(shown) <= 90 else shown[:88] + "…"
         self._show("busy", "Думаю…", f"«{q}»")
         payload = {"session_id": self.session_id, "question": question, "source": "bubble", **(meta or {})}
+        if attach:
+            payload["attachment"] = attach
         self.partial = ""
         self.streaming = True
         self.worker.run(lambda: self.client.ask_stream(payload, lambda t: self.worker.post(self._on_delta, t)),
@@ -393,6 +446,7 @@ class Bubble(tk.Toplevel):
             self.after_cancel(self.flush_job)
             self.flush_job = None
         self.session_id = r.get("session_id")
+        self.attach_lost = bool(self.turns and "[+ буфер," in self.turns[-1][0] and "attachment_chars" not in r)
         self.last_answer = (r.get("answer") or "").strip()
         self.last_at = time.monotonic()
         if self.turns:

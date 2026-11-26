@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from . import keystore
 from . import llm as llm_mod
 from . import stt as stt_mod
+from .tools import cut_clip
 from .config import AUDIO_DIR, DB_PATH, DEFAULT_SYSTEM_PROMPT, PROVIDERS, Config, save_settings
 from .db import Db
 
@@ -37,6 +38,18 @@ class AskIn(BaseModel):
     audio_sec: float | None = None
     stt_ms: int | None = None
     source: str = "pet"
+    attachment: str | None = None  # текст, который пользователь явно приложил (кнопка «Буфер» в облачке)
+
+
+ATTACH_HEAD = "Текст, который пользователь скопировал и приложил к вопросу:"
+
+
+def with_attachment(question: str, attachment: str | None) -> tuple[str, int]:
+    """Вопрос для нейронки с приложенным текстом и сколько знаков приложено (0 — ничего)."""
+    text = (attachment or "").strip()
+    if not text:
+        return question, 0
+    return f"{question}\n\n{ATTACH_HEAD}\n<<<\n{cut_clip(text)}\n>>>", len(text)
 
 
 class SettingsIn(BaseModel):
@@ -261,8 +274,9 @@ def create_app(cfg: Config) -> FastAPI:
                 429, "daily_limit", f"Лимит на сегодня исчерпан: ${spent:.2f} из ${cfg.daily_limit_usd:.2f}."
             )
         history = brain.db.session_messages(session_id, cfg.max_dialog_pairs)
+        prompt, attached = with_attachment(question, body.attachment)
         try:
-            a = await brain.llm.ask(question, history, on_delta=on_delta)
+            a = await brain.llm.ask(prompt, history, on_delta=on_delta)
         except llm_mod.NoApiKey:
             brain.db.insert(**base, status="error", error="no_api_key")
             raise ApiError(500, "no_api_key", "Нет ключа API — открой настройки (шестерёнка в окне Шерпы) и вставь ключ OpenRouter.")
@@ -300,6 +314,7 @@ def create_app(cfg: Config) -> FastAPI:
             "cost_usd": a.cost_usd,
             "llm_ms": a.llm_ms,
             "actions": a.actions,
+            "attachment_chars": attached,  # старый мозг поле не знает — пёс по отсутствию поймёт, что его надо перезапустить
         }
 
     @app.post("/ask")

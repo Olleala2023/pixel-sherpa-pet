@@ -56,9 +56,60 @@ def test_clipboard_empty(monkeypatch):
 
 
 def test_clipboard_long_is_cut(monkeypatch):
-    monkeypatch.setattr(tools, "_clipboard_text", lambda: "я" * 5000)
+    n = tools.CLIP_MAX + 1000
+    monkeypatch.setattr(tools, "_clipboard_text", lambda: "я" * n)
     out = tools.read_clipboard()
-    assert out.startswith("я" * tools.CLIP_MAX) and "обрезано" in out and "5000" in out
+    assert out.startswith("я" * tools.CLIP_MAX) and "обрезано" in out and str(n) in out
+
+
+def test_clipboard_busy_says_so(monkeypatch):
+    def busy():
+        raise tools.ClipboardBusy()
+
+    monkeypatch.setattr(tools, "_clipboard_text", busy)
+    assert "занят" in tools.read_clipboard()
+
+
+class _Fn:
+    """Функция WinAPI для подмены: у неё, как у ctypes, можно задать restype и argtypes."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def __call__(self, *a):
+        return self.f(*a)
+
+
+def _fake_windll(monkeypatch, open_ok):
+    calls = {"open": 0, "closed": False}
+
+    def open_clip(_h):
+        calls["open"] += 1
+        return open_ok(calls["open"])
+
+    user32 = SimpleNamespace(
+        IsClipboardFormatAvailable=_Fn(lambda fmt: True),
+        OpenClipboard=_Fn(open_clip),
+        GetClipboardData=_Fn(lambda fmt: 0),  # «нет данных» — до GlobalLock не доходим
+        CloseClipboard=_Fn(lambda: calls.update(closed=True)),
+    )
+    kernel32 = SimpleNamespace(GlobalLock=_Fn(lambda p: 0), GlobalUnlock=_Fn(lambda p: 1))
+    monkeypatch.setattr(tools.ctypes, "windll", SimpleNamespace(user32=user32, kernel32=kernel32), raising=False)
+    monkeypatch.setattr(tools, "CLIP_PAUSE_S", 0)
+    return calls
+
+
+def test_clipboard_open_retries(monkeypatch):
+    """Буфер занят первые две попытки — третья открывает и закрывает его."""
+    calls = _fake_windll(monkeypatch, lambda n: n >= 3)
+    assert tools._clipboard_text() is None and calls["open"] == 3 and calls["closed"]
+
+
+def test_clipboard_open_gives_up(monkeypatch):
+    calls = _fake_windll(monkeypatch, lambda n: False)
+    with pytest.raises(tools.ClipboardBusy):
+        tools._clipboard_text()
+    assert calls["open"] == tools.CLIP_TRIES
 
 
 def test_tools_registered():

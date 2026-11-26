@@ -62,8 +62,12 @@ class Llm:
                 openrouter_reasoning={"enabled": False},  # справке рассуждения не нужны: дешевле и предсказуемее
                 max_tokens=self.cfg.max_answer_tokens,
             )
-            # instructions (а не system_prompt): подставляются в каждый запуск, даже с message_history
-            self._agent = Agent(model, model_settings=settings, instructions=self.cfg.system_prompt,
+            # instructions (а не system_prompt): подставляются в каждый запуск, даже с message_history.
+            # Подсказка о возможностях — отдельно от «характера», чтобы свой характер её не стирал.
+            instructions = self.cfg.system_prompt
+            if self.cfg.tools:
+                instructions = f"{instructions}\n\n{tools.TOOLS_HINT}"
+            self._agent = Agent(model, model_settings=settings, instructions=instructions,
                                 deps_type=tools.Deps, tools=tools.TOOLS if self.cfg.tools else ())
         return self._agent
 

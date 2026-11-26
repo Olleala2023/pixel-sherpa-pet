@@ -45,6 +45,24 @@ def test_ask_ok_writes_row(client, llm_calls):
     assert llm_calls["ask_calls"] == [("привет", [])]
 
 
+def test_ask_with_attachment(client, llm_calls):
+    """Приложенный текст уходит нейронке вместе с вопросом, а в истории остаётся сам вопрос."""
+    r = client.post("/ask", json={"question": "переведи", "attachment": "  Hello world  "})
+    assert r.status_code == 200 and r.json()["attachment_chars"] == 11
+    prompt = llm_calls["ask_calls"][0][0]
+    assert prompt.startswith("переведи\n\n") and server.ATTACH_HEAD in prompt and "<<<\nHello world\n>>>" in prompt
+    assert rows(client)[0]["question"] == "переведи"
+
+
+def test_ask_attachment_cut_and_blank(client, llm_calls):
+    from brain import tools
+
+    client.post("/ask", json={"question": "а", "attachment": "я" * (tools.CLIP_MAX + 10)})
+    assert "обрезано" in llm_calls["ask_calls"][0][0]
+    r = client.post("/ask", json={"question": "б", "attachment": "  \n "})
+    assert r.json()["attachment_chars"] == 0 and llm_calls["ask_calls"][1][0] == "б"
+
+
 def test_ask_second_turn_passes_history(client, llm_calls):
     sid = client.post("/ask", json={"question": "один"}).json()["session_id"]
     llm_calls["answer"] = make_answer(messages_json='["второй"]')

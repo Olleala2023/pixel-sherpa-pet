@@ -2,7 +2,8 @@
 
 Нейронка сама решает, когда их звать. Напоминание мозг не исполняет: он кладёт его в deps.actions,
 а /ask отдаёт псу — пёс и напомнит (облачко, прыжок, звук). Буфер обмена читается только по просьбе
-в вопросе («что у меня в буфере», «переведи скопированное») и уходит нейронке целиком, до 4000 знаков.
+в вопросе («что у меня в буфере», «переведи скопированное») и уходит нейронке целиком, до CLIP_MAX знаков.
+Надёжнее явное вложение: кнопка «Буфер» в облачке кладёт текст в поле attachment запроса /ask.
 """
 from __future__ import annotations
 
@@ -11,12 +12,29 @@ import ctypes
 import math
 import operator
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from pydantic_ai import RunContext, Tool
 
-CLIP_MAX = 4000
+CLIP_MAX = 8000
+CLIP_TRIES = 5  # буфер бывает занят другой программой доли секунды — пробуем ещё
+CLIP_PAUSE_S = 0.05
+
+# Подсказка нейронке о возможностях: добавляется к характеру, когда инструменты включены.
+TOOLS_HINT = (
+    "Твои возможности: дата и время (now), точный счёт (calc), напоминание до суток (set_reminder), "
+    "текст из буфера обмена (read_clipboard). Зови read_clipboard, если пользователь говорит о тексте, "
+    "который скопировал, выделил, «вот этот текст», «то, что я тебе дал/скинул/записал». "
+    "Если текст из буфера уже приложен к вопросу, read_clipboard не зови. "
+    "На «что ты умеешь» перечисли это простыми словами и добавь: чтобы спросить про скопированный текст, "
+    "нажми «Буфер» в облачке во время записи или скажи «в буфере»."
+)
+
+
+class ClipboardBusy(Exception):
+    """Буфер открыт другой программой и не освободился за CLIP_TRIES попыток."""
 REMINDER_MAX_MIN = 24 * 60
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
 
@@ -90,16 +108,25 @@ def set_reminder(ctx: RunContext[Deps], minutes: float, text: str) -> str:
 def read_clipboard() -> str:
     """Текст из буфера обмена пользователя. Зови, только если пользователь сам говорит о буфере,
     скопированном или «вот этом тексте»."""
-    text = _clipboard_text()
+    try:
+        text = _clipboard_text()
+    except ClipboardBusy:
+        return "Буфер обмена сейчас занят другой программой. Попроси пользователя повторить вопрос через пару секунд."
     if text is None:
-        return "Буфер обмена пуст или в нём не текст."
+        return ("Буфер обмена пуст или в нём не текст (картинка, файл). Скажи пользователю: скопируй текст "
+                "(Ctrl+C) и спроси снова или нажми «Буфер» в облачке во время записи.")
+    return cut_clip(text)
+
+
+def cut_clip(text: str) -> str:
+    """Предел для текста из буфера: и для инструмента, и для явного вложения в /ask."""
     if len(text) > CLIP_MAX:
         return text[:CLIP_MAX] + f"\n…(обрезано, всего {len(text)} знаков)"
     return text
 
 
 def _clipboard_text() -> str | None:
-    """CF_UNICODETEXT из буфера Windows через WinAPI (в мозге нет Tk)."""
+    """CF_UNICODETEXT из буфера Windows через WinAPI (в мозге нет Tk). None — нет текста; ClipboardBusy — занят."""
     CF_UNICODETEXT = 13
     try:
         u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
@@ -109,8 +136,15 @@ def _clipboard_text() -> str | None:
     k32.GlobalLock.argtypes = [ctypes.c_void_p]
     k32.GlobalLock.restype = ctypes.c_void_p
     k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    if not u32.OpenClipboard(None):
+    if not u32.IsClipboardFormatAvailable(CF_UNICODETEXT):
         return None
+    for i in range(CLIP_TRIES):
+        if u32.OpenClipboard(None):
+            break
+        if i < CLIP_TRIES - 1:
+            time.sleep(CLIP_PAUSE_S)
+    else:
+        raise ClipboardBusy()
     try:
         h = u32.GetClipboardData(CF_UNICODETEXT)
         if not h:

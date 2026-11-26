@@ -247,6 +247,7 @@ class SherpaDesktopPet:
         self.menu = tk.Menu(self.root, tearoff=0)
         hk = f", {self.hotkey.combo}" if self.hotkey and self.hotkey.ok else ""
         self.menu.add_command(label=f"Спросить голосом… (двойной клик{hk})", command=self.ask_voice)
+        self.menu.add_command(label="Спросить про скопированный текст…", command=self.ask_clipboard)
         self.menu.add_command(label="История запросов…", command=self.open_history)
         self.menu.add_command(label="Настройки нейронки…", command=self.open_settings)
         self.reminders_menu = tk.Menu(self.menu, tearoff=0, postcommand=self._fill_reminders_menu)
@@ -565,6 +566,17 @@ class SherpaDesktopPet:
     def ask_bubble(self):
         """Вопрос облачком: двойной щелчок — запись, ещё щелчок — готово."""
         self._get_bubble().toggle()
+
+    def ask_clipboard(self):
+        """Пункт меню: запись облачком, к вопросу сразу приложен текст из буфера (в окне справки — Ctrl+V в поле)."""
+        b = self._get_bubble()
+        if b.busy:
+            return
+        if b.recording:
+            if not b.attach:
+                b.toggle_attach()
+        else:
+            b.start_record(attach=True)
 
     def _bubble_shown(self) -> bool:
         return self.bubble is not None and self.bubble.shown
