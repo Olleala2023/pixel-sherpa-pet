@@ -40,6 +40,7 @@ ERROR_ALREADY_EXISTS = 183
 SOUNDS_DIR = ROOT / "assets" / "sounds"
 SND_LAND = SOUNDS_DIR / "sherpa_land.wav"
 SND_BOUNCE = SOUNDS_DIR / "sherpa_bounce.wav"
+SND_REMINDER = SOUNDS_DIR / "sherpa_reminder.wav"  # мелодия сработавшего напоминания (сгенерирована нейросетью, обрезана)
 
 # Падение: настоящее ускорение в px/с², скорость растёт до самого удара
 GRAVITY = 3000.0
@@ -416,7 +417,7 @@ class SherpaDesktopPet:
         self.reminders.remove(r)
         self.hold_pose("jump", 2.0)
         if self.sound_on:
-            play_sound(SND_LAND)
+            play_sound(SND_REMINDER)
 
     def cancel_reminder(self, r):
         if r in self.reminders:

@@ -199,6 +199,7 @@ references/            чужие репозитории для сравнени
 ```powershell
 python -m sherpa.sprites         # пересобрать кадры, GIF, Shimeji и sherpa.ico
 python tools\make_sounds.py      # синтезировать звуки (нужен только numpy)
+python tools\make_reminder_sounds.py  # 15 вариантов звука напоминания + страница прослушивания
 python tools\demo_krug.py        # проверить физику падения и звуки на простом кружке
 python tools\spike.py путь.wav   # разовая проверка распознавания и нейронки
 python -m brain                  # запустить «мозг» вручную
