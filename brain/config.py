@@ -32,7 +32,10 @@ stt_idle_unload_s = 300
 brain_idle_exit_s = 3600
 audio_keep = 50
 max_audio_s = 60
-tools = true   # нейронке можно звать инструменты: время, счёт, напоминание, буфер обмена
+tools = true   # нейронке можно звать инструменты: время, счёт, напоминание, буфер обмена, файлы
+web_search = true        # поиск в интернете через OpenRouter (платно, сверх токенов) и чтение страницы по ссылке
+web_engine = "parallel"  # движок поиска OpenRouter: parallel, exa, perplexity, firecrawl, auto
+web_mode = "fast"        # режим движка: у parallel fast/turbo — $0,001 за поиск, basic/advanced — $0,005
 system_prompt = "{DEFAULT_SYSTEM_PROMPT}"
 
 [gigaam]
@@ -72,6 +75,9 @@ class Config:
     audio_keep: int = 50
     max_audio_s: float = 60
     tools: bool = True
+    web_search: bool = True
+    web_engine: str = "parallel"
+    web_mode: str = "fast"
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     gigaam_model: Path = field(default_factory=Path)
     gigaam_tokens: Path = field(default_factory=Path)

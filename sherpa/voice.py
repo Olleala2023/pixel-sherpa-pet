@@ -32,6 +32,8 @@ TOOL_LABELS = {
     "set_reminder": "Ставлю напоминание…",
     "read_clipboard": "Смотрю в буфер обмена…",
     "find_files": "Ищу файлы…",
+    "web_search": "Ищу в интернете…",
+    "web_fetch": "Читаю страницу…",
 }
 
 

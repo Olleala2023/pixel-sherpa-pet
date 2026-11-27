@@ -173,3 +173,42 @@ def test_reset_drops_agent(llm):
     llm._agent = object()
     llm.reset()
     assert llm._agent is None
+
+
+# ---------- интернет: поиск OpenRouter и чтение страницы ----------
+
+def test_web_tools_follow_config(cfg):
+    from brain.llm import WEB_MAX_USES, web_tools
+
+    fetch, caps = web_tools(cfg)  # по умолчанию включено: parallel, fast
+    assert [t.name for t in fetch] == ["web_fetch"] and len(caps) == 1
+    search = caps[0].tool
+    st = search.provider_settings["openrouter"]
+    assert search.max_uses == WEB_MAX_USES and st["engine"] == "parallel" and st["mode"] == "fast"
+    cfg.web_search = False
+    assert web_tools(cfg) == ([], [])
+    cfg.web_search, cfg.tools = True, False
+    assert web_tools(cfg) == ([], [])
+
+
+def test_web_searches_counted_from_provider_details():
+    from pydantic_ai.messages import ModelRequest, TextPart, UserPromptPart
+
+    from brain.llm import web_searches
+
+    msgs = [
+        ModelRequest(parts=[UserPromptPart(content="q")]),
+        ModelResponse(parts=[TextPart(content="a")],
+                      provider_details={"cost": 0.001, "server_tool_use": {"web_search_requests": 1}}),
+        ModelResponse(parts=[TextPart(content="b")], provider_details={"cost": 0.001}),
+        ModelResponse(parts=[TextPart(content="c")], provider_details={"server_tool_use": {"web_search_requests": 2}}),
+    ]
+    assert web_searches(msgs) == 3
+
+
+def test_config_web_defaults(paths):
+    from brain.config import load_config
+
+    c = load_config(paths.config)
+    assert (c.web_search, c.web_engine, c.web_mode) == (True, "parallel", "fast")
+    assert 'web_engine = "parallel"' in paths.config.read_text(encoding="utf-8")

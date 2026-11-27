@@ -10,10 +10,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     ModelMessagesTypeAdapter,
     ModelResponse,
+    NativeToolCallPart,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -21,6 +24,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
+from pydantic_ai.native_tools import OpenRouterWebSearchToolSettings, WebSearchTool
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai.usage import UsageLimits
 
@@ -33,6 +37,29 @@ KEY_URL = "https://openrouter.ai/api/v1/key"
 # Предел шагов на один вопрос: инструменты (поиск и т.п.) не должны зациклиться и съесть дневной лимит.
 MAX_REQUESTS = 6     # обращений к модели
 MAX_TOOL_CALLS = 8   # вызовов инструментов
+# Веб-поиск OpenRouter (серверный инструмент openrouter:web_search): платный, поэтому узко.
+WEB_MAX_USES = 1         # поисков за одно обращение к модели (на вопрос их бывает 1–2)
+WEB_MAX_RESULTS = 3      # ссылок за поиск (до 10 входят в цену)
+WEB_MAX_CHARS = 1500     # текста с каждой найденной страницы — меньше токенов
+PAGE_MAX_CHARS = 8000    # «прочитай страницу по ссылке» — не больше
+
+
+def web_tools(cfg: Config) -> tuple[list, list]:
+    """(обычные инструменты, возможности агента) для интернета: чтение страницы и поиск OpenRouter."""
+    if not (cfg.tools and cfg.web_search):
+        return [], []
+    search = WebSearchTool(max_uses=WEB_MAX_USES, provider_settings={"openrouter": OpenRouterWebSearchToolSettings(
+        engine=cfg.web_engine, mode=cfg.web_mode, max_results=WEB_MAX_RESULTS, max_characters=WEB_MAX_CHARS)})
+    return [web_fetch_tool(max_content_length=PAGE_MAX_CHARS)], [NativeTool(search)]
+
+
+def web_searches(messages) -> int:
+    """Сколько поисков OpenRouter сделал за ответ: server_tool_use.web_search_requests в ответах модели."""
+    n = 0
+    for m in messages:
+        if isinstance(m, ModelResponse) and m.provider_details:
+            n += int((m.provider_details.get("server_tool_use") or {}).get("web_search_requests") or 0)
+    return n
 
 
 class NoApiKey(Exception):
@@ -74,8 +101,11 @@ class Llm:
             instructions = self.cfg.system_prompt
             if self.cfg.tools:
                 instructions = f"{instructions}\n\n{tools.TOOLS_HINT}"
-            self._agent = Agent(model, model_settings=settings, instructions=instructions,
-                                deps_type=tools.Deps, tools=tools.TOOLS if self.cfg.tools else ())
+            web, caps = web_tools(self.cfg)
+            if web:
+                instructions = f"{instructions}\n{tools.WEB_HINT}"
+            self._agent = Agent(model, model_settings=settings, instructions=instructions, deps_type=tools.Deps,
+                                tools=[*tools.TOOLS, *web] if self.cfg.tools else (), capabilities=caps)
         return self._agent
 
     def reset(self) -> None:
@@ -138,6 +168,8 @@ class Llm:
                 elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
                     if on_delta:
                         on_delta(ev.delta.content_delta)
+                elif isinstance(ev, PartStartEvent) and isinstance(ev.part, NativeToolCallPart) and on_tool:
+                    on_tool(ev.part.tool_name)  # поиск OpenRouter идёт на сервере — видно только начало
                 elif isinstance(ev, FunctionToolCallEvent) and on_tool:
                     on_tool(ev.part.tool_name)
 
@@ -151,7 +183,9 @@ class Llm:
         new = result.new_messages()
         costs = [m.provider_details.get("cost") for m in new if isinstance(m, ModelResponse) and m.provider_details]
         called = [p.tool_name for m in new if isinstance(m, ModelResponse) for p in m.parts
-                  if isinstance(p, ToolCallPart)]
+                  if isinstance(p, (ToolCallPart, NativeToolCallPart))]
+        # поиск OpenRouter идёт на его сервере: в сообщениях его нет, есть только счётчик в provider_details
+        called += ["web_search"] * web_searches(new)
         costs = [float(c) for c in costs if c is not None]
         cost = sum(costs) if costs else self._price_cost(tin, tout)
         return Answer(
