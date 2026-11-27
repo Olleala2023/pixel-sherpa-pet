@@ -23,6 +23,7 @@ def test_health(client):
     assert r.status_code == 200
     j = r.json()
     assert j["ok"] is True and j["stt_loaded"] is False and j["model"] == client.cfg.model and "pid" in j
+    assert j["stt_model"] == client.cfg.gigaam_model.parent.name
 
 
 # ---------- /ask ----------

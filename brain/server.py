@@ -125,6 +125,7 @@ def create_app(cfg: Config) -> FastAPI:
         return {
             "ok": True,
             "stt_loaded": brain.stt.loaded,
+            "stt_model": brain.stt.model_name,
             "vad": brain.stt.vad_ok,
             "model": cfg.model,
             "pid": os.getpid(),

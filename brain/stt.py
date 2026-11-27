@@ -83,6 +83,11 @@ class Stt:
     def loaded(self) -> bool:
         return self.rec is not None
 
+    @property
+    def model_name(self) -> str:
+        """Имя модели речи — по папке с файлом модели (gigaam-v4-ctc-e2e и т.п.)."""
+        return self.cfg.gigaam_model.parent.name
+
     def _load(self) -> None:
         import sherpa_onnx
 
@@ -93,7 +98,7 @@ class Stt:
             num_threads=self.cfg.gigaam_threads,
             decoding_method="greedy_search",
         )
-        log.info("GigaAM загружена за %.2f с", time.perf_counter() - t0)
+        log.info("GigaAM загружена за %.2f с: %s", time.perf_counter() - t0, self.model_name)
 
     def unload(self) -> None:
         if self.rec is not None:
