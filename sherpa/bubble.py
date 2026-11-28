@@ -28,6 +28,7 @@ TAIL_H = 12
 TAIL_W = 18
 FOOT_H = 24
 SESSION_TTL = 600  # через 10 мин тишины следующий вопрос — новая тема
+METER_H = 20  # полоски громкости во время записи
 I_PASTE = ""  # Segoe MDL2: «вставить» — приложить текст из буфера обмена
 CLIP_TRIES = 3  # буфер бывает занят другой программой доли секунды
 I_OPEN = ""  # Segoe MDL2: «открыть в новом окне»
@@ -107,6 +108,12 @@ class Bubble(tk.Toplevel):
         self._icon(self.foot, I_COPY, "Копировать", self.copy).pack(side="left", padx=(4, 0))
         self._icon(self.foot, I_OPEN, "В окне", self.to_window).pack(side="left", padx=(4, 0))
         self._icon(self.foot, I_CLOSE, None, self.hide).pack(side="right")
+        # полоски громкости во время записи (meter.py): видно, что микрофон слышит
+        self.meter_cv = tk.Canvas(self, bg=C["card"], highlightthickness=0, bd=0, height=METER_H)
+        self.meter_bars = None
+        self.meter_w = 0
+        self.meter_reader = None
+        self.meter_level = None
         self.close_btn = self._icon(self, I_CLOSE, None, self.cancel)
         self.clip_btn = self._icon(self, I_PASTE, "Приложить скопированный текст", self.toggle_attach)
 
@@ -159,7 +166,8 @@ class Bubble(tk.Toplevel):
         """Раскладывает содержимое под текущий режим и перерисовывает облачко."""
         cv = self.canvas
         cv.delete("content")
-        for w in (self.text, self.q_lbl, self.status, self.hint, self.foot, self.close_btn, self.clip_btn):
+        for w in (self.text, self.q_lbl, self.status, self.hint, self.foot, self.close_btn, self.clip_btn,
+                  self.meter_cv):
             w.place_forget()
         y = PAD
         if self.mode == "answer":
@@ -192,6 +200,17 @@ class Bubble(tk.Toplevel):
             self.hint.config(wraplength=tw)
             self.update_idletasks()
             y += self.status.winfo_reqheight()
+            if self.mode == "listen":
+                if self.meter_w != tw:
+                    from .meter import Bars
+
+                    self.meter_cv.delete("all")
+                    self.meter_cv.config(width=tw)
+                    self.meter_bars = Bars(self.meter_cv, 0, 0, tw, METER_H, 36, C["blue"], C["card"])
+                    self.meter_w = tw
+                cv.create_window(PAD, y + 4, window=self.meter_cv, anchor="nw", width=tw, height=METER_H,
+                                 tags="content")
+                y += METER_H + 4
             if self.hint.cget("text"):
                 cv.create_window(PAD, y + 2, window=self.hint, anchor="nw", width=tw, tags="content")
                 y += self.hint.winfo_reqheight() + 2
@@ -324,7 +343,20 @@ class Bubble(tk.Toplevel):
             self.toggle_attach()
         # звук уходит мозгу по ходу записи: он просыпается, грузит модель и распознаёт фразы между паузами
         self.live = LiveUpload(self.client, self.rec, lambda t: self.worker.post(self._on_live_text, t))
+        from .meter import ChunkReader, Level
+
+        self.meter_reader, self.meter_level = ChunkReader(self.rec), Level()
+        if self.meter_bars is not None:
+            self.meter_bars.clear()
         self._tick()
+        self._meter_tick()
+
+    def _meter_tick(self) -> None:
+        if not self.rec.active or self.mode != "listen":
+            return
+        if self.meter_bars is not None:
+            self.meter_bars.push(self.meter_level.feed(self.meter_reader.read()))
+        self.after(40, self._meter_tick)
 
     # --- текст из буфера обмена: приложить к вопросу явно, не надеясь, что нейронка сама позовёт буфер ---
     def _set_clip_label(self, text: str) -> None:

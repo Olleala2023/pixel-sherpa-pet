@@ -215,6 +215,15 @@ class SherpaDesktopPet:
             self.hotkey = GlobalHotkey()  # Ctrl+Alt+Space — спросить, не трогая мышь
         except Exception:  # noqa: BLE001 — не Windows или клавиша занята: живём без неё
             self.hotkey = None
+        # диктовка (dictation.py): зажал левый Alt — говоришь — отпустил, текст встаёт под курсор
+        self.dictation = None
+        self.dictation_window = None
+        try:
+            from .dictation import Dictation
+
+            self.dictation = Dictation(self, self._client())
+        except Exception:  # noqa: BLE001 — нет numpy/sounddevice или не Windows: без диктовки
+            self.dictation = None
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
@@ -249,6 +258,9 @@ class SherpaDesktopPet:
         hk = f", {self.hotkey.combo}" if self.hotkey and self.hotkey.ok else ""
         self.menu.add_command(label=f"Спросить голосом… (двойной клик{hk})", command=self.ask_voice)
         self.menu.add_command(label="Спросить про скопированный текст…", command=self.ask_clipboard)
+        if self.dictation is not None:
+            self.menu.add_command(label="Диктовка…", command=self.open_dictation)
+            self.menu.add_command(label="Скопировать последнюю диктовку", command=self.copy_dictation)
         self.menu.add_command(label="История запросов…", command=self.open_history)
         self.menu.add_command(label="Настройки нейронки…", command=self.open_settings)
         self.reminders_menu = tk.Menu(self.menu, tearoff=0, postcommand=self._fill_reminders_menu)
@@ -286,9 +298,10 @@ class SherpaDesktopPet:
         self.save_prefs()
 
     def save_prefs(self):
-        """Размер и галочки — в sherpa-settings.json: при следующем запуске пёс такой же."""
-        prefs.save({"scale": self.scale, "roaming": self.roaming, "sound": self.sound_on,
-                    "bubble": self.var_bubble.get()})
+        """Размер, галочки и диктовка — в sherpa-settings.json: при следующем запуске пёс такой же."""
+        self.prefs.update({"scale": self.scale, "roaming": self.roaming, "sound": self.sound_on,
+                           "bubble": self.var_bubble.get()})
+        prefs.save(self.prefs)
 
     def _clamp_position(self):
         min_x = float(self.work_left + 8)
@@ -556,6 +569,8 @@ class SherpaDesktopPet:
                          creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
         if self.hotkey is not None:
             self.hotkey.stop()
+        if self.dictation is not None:
+            self.dictation.close()
         self.root.destroy()
 
     def _auto_check_updates(self):
@@ -615,6 +630,20 @@ class SherpaDesktopPet:
         from .voice_ui import SettingsWindow
 
         self.settings_window = SettingsWindow(self, self._client())
+
+    def open_dictation(self):
+        if self.dictation_window is not None and self.dictation_window.winfo_exists():
+            self.dictation_window.lift()
+            return
+        from .dictation import DictationSettings
+
+        self.dictation_window = DictationSettings(self, self.dictation)
+
+    def copy_dictation(self):
+        if self.dictation.copy_last():
+            self._say("Последняя диктовка в буфере", "вставь Ctrl+V", 4.0)
+        else:
+            self._say("Диктовок пока не было", f"зажми {self.dictation.spec.human()} и говори", 5.0)
 
     def on_right_click(self, event):
         try:
