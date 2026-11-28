@@ -230,7 +230,14 @@ class LiveSession:
     как только VAD увидел после него паузу. Итог совпадает с transcribe() той же записи: те же окна VAD,
     те же куски. Без VAD — копим звук и распознаём всё в конце (transcribe).
 
+    Пока фраза не кончилась (человек говорит без пауз), её начало распознаётся черновиком (partial):
+    не чаще раза в PARTIAL_STEP_S нового звука и не чаще, чем втрое дольше прошлого черновика, — так текст
+    бежит по ходу речи. В итог черновик не идёт: готовый кусок распознаётся заново целиком.
+
     Методы блокирующие: сервер зовёт их из пула потоков под stt_lock."""
+
+    PARTIAL_STEP_S = 0.6
+    PARTIAL_MIN_S = 0.5  # короче — нечего показывать
 
     def __init__(self, stt: Stt):
         self.stt = stt
@@ -243,6 +250,9 @@ class LiveSession:
         self.segments = 0
         self.stt_ms = 0
         self.last_used = time.monotonic()
+        self.partial = ""  # черновик фразы, которая ещё говорится
+        self._partial_n = 0  # сколько звука было при прошлом черновике
+        self._partial_wait = int(self.PARTIAL_STEP_S * SR)
 
     def _audio(self) -> np.ndarray:
         if len(self.parts) > 1:
@@ -271,7 +281,31 @@ class LiveSession:
         if self.cut is None:
             return []
         self.cut.feed(x)
-        return self._decode_spans(self.cut.spans())
+        new = self._decode_spans(self.cut.spans())
+        if new:
+            self.partial = ""
+        self._step_partial()
+        return new
+
+    def _step_partial(self) -> None:
+        """Черновик текущей фразы: звук от конца прошлого куска до сейчас (не длиннее max_speech_s)."""
+        speaking = getattr(self.vad, "is_speech_detected", None)
+        if speaking is None or not speaking():
+            self.partial = ""
+            return
+        if self.n - self._partial_n < self._partial_wait:
+            return
+        a = max(self.prev_end[0], self.n - int((self.stt.cfg.vad.max_speech_s + 1) * SR))
+        if self.n - a < self.PARTIAL_MIN_S * SR:
+            return
+        t0 = time.perf_counter()
+        self.stt.ensure_loaded()
+        self.partial = self.stt.decode(self._audio()[a : self.n])
+        sec = time.perf_counter() - t0
+        self.stt_ms += int(sec * 1000)
+        self._partial_n = self.n
+        # медленная машина: черновики реже, чтобы не отставать от речи
+        self._partial_wait = int(max(self.PARTIAL_STEP_S, 3 * sec) * SR)
 
     def finish(self, x: np.ndarray | None = None) -> tuple[SttResult, list[str]]:
         """Остаток звука и конец записи → (итог как у transcribe, тексты последних кусков)."""
@@ -282,6 +316,7 @@ class LiveSession:
             r = self.stt.transcribe(audio)
             return r, [r.text] if r.text else []
         t0 = time.perf_counter()
+        self.partial = ""
         new += self._decode_spans(self.cut.flush())
         tail_ms = int((time.perf_counter() - t0) * 1000)
         log.info("живое распознавание: %.1f с аудио, %d кусков, %d мс на распознавание, после записи — %d мс",

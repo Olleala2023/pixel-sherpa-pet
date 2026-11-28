@@ -190,7 +190,7 @@ def create_app(cfg: Config) -> FastAPI:
             log.exception("ошибка живого распознавания")
             brain.live.pop(lid, None)
             raise ApiError(500, "stt_failed", f"Распознавание сломалось: {e}")
-        return {"new": new, "text": s.text}
+        return {"new": new, "text": s.text, "partial": s.partial}
 
     @app.post("/listen/{lid}/finish")
     async def listen_finish(lid: str, request: Request):

@@ -120,6 +120,38 @@ def test_live_last_phrase_comes_with_finish(fake_stt):
     assert new == ["фраза3"] and r.text.endswith("фраза3")
 
 
+class SpeakingVad(FakeVad):
+    """Как FakeVad, но знает, идёт ли речь прямо сейчас (у настоящего Silero — is_speech_detected)."""
+
+    def is_speech_detected(self):
+        return any(a <= self.pos < b + SILENCE for a, b in self.spans)
+
+
+def test_live_partial_while_speaking(fake_stt, monkeypatch):
+    """Длинная фраза без пауз: черновик бежит по ходу речи, в итог не попадает, после паузы — пустой."""
+    monkeypatch.setattr(fake_stt, "make_vad", lambda: SpeakingVad([(SR * 1, SR * 9)]))
+    s = LiveSession(fake_stt)
+    x, step, partials = audio(11), int(0.4 * SR), []
+    for i in range(0, len(x), step):
+        s.accept(x[i : i + step])
+        partials.append(s.partial)
+    drafts = [p for p in partials if p]
+    assert len(set(drafts)) >= 5  # обновлялся много раз, пока фраза говорилась
+    assert partials[-1] == "" and s.texts and s.texts[0] not in drafts  # кусок готов — черновик убран
+    r, _ = s.finish()
+    assert r.text == s.texts[0] and len(fake_stt.decoded) > 1
+
+
+def test_live_partial_throttled_on_slow_machine(fake_stt, monkeypatch):
+    monkeypatch.setattr(fake_stt, "make_vad", lambda: SpeakingVad([(0, SR * 20)]))
+    s = LiveSession(fake_stt)
+    s.accept(audio(1))
+    assert s.partial and s._partial_wait == int(LiveSession.PARTIAL_STEP_S * SR)
+    monkeypatch.setattr(stt_mod.time, "perf_counter", iter([0.0, 2.0] * 10).__next__)  # черновик — 2 с
+    s.accept(audio(1))
+    assert s._partial_wait == 6 * SR
+
+
 def test_live_without_vad_falls_back_to_transcribe(cfg, monkeypatch):
     s = Stt(cfg)
     monkeypatch.setattr(s, "make_vad", lambda: None)
@@ -230,7 +262,9 @@ class FakeClient:
     def listen_chunk(self, lid, pcm):
         self.sent.append(pcm)
         n = len(self.sent)
-        return {"new": ["т"] if n == 2 else [], "text": f"текст{n}"}
+        # 1-я порция: черновик; 2-я: кусок готов; 3-я: черновик следующей фразы
+        return {"new": ["т"] if n == 2 else [], "text": "текст" if n >= 2 else "",
+                "partial": {1: "те", 3: "дальше"}.get(n, "")}
 
     def listen_finish(self, lid, pcm):
         self.calls.append(("finish", pcm))
@@ -261,7 +295,7 @@ def test_live_upload_sends_new_audio_and_rest(monkeypatch):
     pcm = b"".join(rec.chunks) + b"\x09" * 50  # хвост, который не успели отправить
     r = up.finish(make_wav(pcm))
     assert b"".join(cl.sent) + cl.calls[-1][1] == pcm  # всё ушло ровно один раз, по порядку
-    assert r["text"] == "итог" and texts == ["текст2"]
+    assert r["text"] == "итог" and texts == ["те", "текст", "текст дальше"]
 
 
 def test_live_upload_old_brain_falls_back(monkeypatch):

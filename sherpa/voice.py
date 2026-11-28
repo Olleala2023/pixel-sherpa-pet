@@ -257,7 +257,8 @@ class Recorder:
 
 class LiveUpload:
     """Пока идёт запись, раз в SEND_S отправляет мозгу новый звук; когда мозг распознал очередной кусок
-    (после паузы в речи), зовёт on_text(весь текст на сейчас) — из фонового потока.
+    (после паузы в речи) или обновил черновик фразы, которая ещё говорится, зовёт on_text(весь текст
+    на сейчас вместе с черновиком) — из фонового потока.
 
     finish(wav) дожидается отправки и возвращает итог как у /transcribe. Мозг старой версии без /listen
     или потерянная запись — распознаём готовый WAV по-старому, одним запросом."""
@@ -268,6 +269,7 @@ class LiveUpload:
         self.client, self.rec, self.on_text = client, rec, on_text
         self.lid: str | None = None
         self.sent = 0  # сколько байт PCM уже у мозга
+        self.shown = ""  # что последний раз отдали в on_text
         self.error: Exception | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True, name="live-upload")
@@ -287,8 +289,10 @@ class LiveUpload:
             return
         r = self.client.listen_chunk(self.lid, new)
         self.sent += len(new)
-        if r.get("new"):
-            self.on_text(r.get("text", ""))
+        text = " ".join(t for t in (r.get("text", ""), r.get("partial", "")) if t)
+        if r.get("new") or text != self.shown:
+            self.shown = text
+            self.on_text(text)
 
     def cancel(self) -> None:
         self._stop.set()
