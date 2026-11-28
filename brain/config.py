@@ -20,11 +20,15 @@ DEFAULT_SYSTEM_PROMPT = (
     "Если вопрос неясен — задай один уточняющий вопрос."
 )
 
+PROVIDERS = {"openrouter": "OpenRouter"}  # на будущее: сюда добавляются другие
+# модель, которая подставляется при выборе провайдера; человек может поставить свою в окне «Настройки»
+DEFAULT_MODELS = {"openrouter": "deepseek/deepseek-v4.1-flash-1017"}
+
 DEFAULT_TOML = f'''# Настройки мозга Шерпы. Ключ API сюда НЕ пишется: он в диспетчере учётных данных Windows (окно «Настройки»)
 # или в переменной окружения OPENROUTER_API_KEY. Провайдер и модель тоже меняются в окне «Настройки».
 port = 8765
 provider = "openrouter"
-model = "deepseek/deepseek-v4-flash"
+model = "{DEFAULT_MODELS['openrouter']}"
 daily_limit_usd = 0.5
 max_answer_tokens = 1000
 max_dialog_pairs = 6
@@ -66,7 +70,7 @@ class VadCfg:
 class Config:
     port: int = 8765
     provider: str = "openrouter"
-    model: str = "deepseek/deepseek-v4-flash"
+    model: str = DEFAULT_MODELS["openrouter"]
     daily_limit_usd: float = 0.5
     max_answer_tokens: int = 1000
     max_dialog_pairs: int = 6
@@ -83,9 +87,6 @@ class Config:
     gigaam_tokens: Path = field(default_factory=Path)
     gigaam_threads: int = 4
     vad: VadCfg = field(default_factory=lambda: VadCfg(BRAIN_DIR / "models" / "silero_vad.onnx"))
-
-
-PROVIDERS = {"openrouter": "OpenRouter"}  # на будущее: сюда добавляются другие
 
 
 def save_settings(provider: str, model: str, path: Path | None = None, system_prompt: str | None = None) -> None:

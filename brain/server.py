@@ -22,7 +22,7 @@ from . import keystore
 from . import llm as llm_mod
 from . import stt as stt_mod
 from .tools import cut_clip
-from .config import AUDIO_DIR, DB_PATH, DEFAULT_SYSTEM_PROMPT, PROVIDERS, Config, save_settings
+from .config import AUDIO_DIR, DB_PATH, DEFAULT_MODELS, DEFAULT_SYSTEM_PROMPT, PROVIDERS, Config, save_settings
 from .db import Db
 
 log = logging.getLogger("brain.server")
@@ -369,8 +369,8 @@ def create_app(cfg: Config) -> FastAPI:
     def settings_view() -> dict:
         key, src = keystore.get_key(cfg.provider)
         hint = ("…" + key[-4:]) if key and len(key) >= 12 else ("•••" if key else None)  # ключ целиком не отдаём
-        return {"provider": cfg.provider, "providers": PROVIDERS, "model": cfg.model, "key_source": src,
-                "key_hint": hint, "system_prompt": cfg.system_prompt, "default_system_prompt": DEFAULT_SYSTEM_PROMPT}
+        return {"provider": cfg.provider, "providers": PROVIDERS, "model": cfg.model, "default_models": DEFAULT_MODELS,
+                "key_source": src, "key_hint": hint, "system_prompt": cfg.system_prompt, "default_system_prompt": DEFAULT_SYSTEM_PROMPT}
 
     @app.get("/settings")
     async def get_settings():
@@ -378,7 +378,8 @@ def create_app(cfg: Config) -> FastAPI:
 
     def _validated(body: SettingsIn) -> tuple[str, str, str | None, str | None]:
         """(провайдер, модель, новый ключ, ключ для проверки) или ApiError."""
-        provider, model = body.provider.strip(), body.model.strip()
+        provider = body.provider.strip()
+        model = body.model.strip() or DEFAULT_MODELS.get(provider, "")  # пустое поле — модель по умолчанию
         new_key = (body.api_key or "").strip() or None
         if provider not in PROVIDERS:
             raise ApiError(400, "bad_provider", f"Неизвестный провайдер: {provider}.")

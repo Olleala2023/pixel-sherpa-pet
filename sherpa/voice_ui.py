@@ -1018,10 +1018,13 @@ class SettingsWindow(CardWindow):
         self.combo = ttk.Combobox(self.body, textvariable=self.provider, state="readonly",
                                   values=list(self.providers.values()), style=_combo_style(self), font=(UI, 10))
         self.combo.pack(fill="x")
+        self.combo.bind("<<ComboboxSelected>>", lambda e: self._provider_changed())
+        self.default_models: dict[str, str] = {}  # провайдер → модель по умолчанию (отдаёт мозг)
 
         self._label("Модель")
         self.model = self._entry()
-        self._link_line("Точное имя — на ", "openrouter.ai/models", "https://openrouter.ai/models")
+        row_m = self._link_line("Точное имя — на ", "openrouter.ai/models", "https://openrouter.ai/models")
+        LinkButton(row_m, "По умолчанию", self._model_default).pack(side="right")
 
         self._label("Ключ API")
         self.key = self._entry(show="•", eye=True)
@@ -1117,14 +1120,16 @@ class SettingsWindow(CardWindow):
         lnk = tk.Label(row, text=text, bg=C["card"], fg=C["blue_dk"], font=(UI, 8, "underline"), cursor="hand2")
         lnk.pack(side="left")
         lnk.bind("<Button-1>", lambda e: webbrowser.open(url))
+        return row
 
     # --- данные ---
     def _fill(self, st: dict) -> None:
         self.providers = st.get("providers") or self.providers
         self.combo.config(values=list(self.providers.values()))
         self.provider.set(self.providers.get(st.get("provider"), "OpenRouter"))
+        self.default_models = st.get("default_models") or {}
         self.model.delete(0, "end")
-        self.model.insert(0, st.get("model", ""))
+        self.model.insert(0, st.get("model", "") or self.default_models.get(self._provider_id(), ""))
         self._key_state(st.get("key_source"), st.get("key_hint"))
         if "system_prompt" in st:
             self.prompt_loaded = True
@@ -1133,6 +1138,20 @@ class SettingsWindow(CardWindow):
             self.prompt.insert("1.0", st["system_prompt"])
             self.prompt.edit_reset()
         self.set_subtitle("Нейронка для справки")
+
+    def _model_default(self) -> None:
+        """Модель по умолчанию для выбранного провайдера (мозг старой версии их не знает — тогда ничего)."""
+        m = self.default_models.get(self._provider_id())
+        if m:
+            self.model.delete(0, "end")
+            self.model.insert(0, m)
+
+    def _provider_changed(self) -> None:
+        """Сменили провайдера: пустое поле или модель по умолчанию другого провайдера — подставляем его модель.
+        Свою модель, которую человек вписал сам, не трогаем."""
+        cur = self.model.get().strip()
+        if not cur or cur in self.default_models.values():
+            self._model_default()
 
     def _prompt_default(self) -> None:
         self.prompt.delete("1.0", "end")

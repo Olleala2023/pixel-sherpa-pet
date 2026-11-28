@@ -266,9 +266,20 @@ def test_post_settings_bad_provider(client):
     assert r.status_code == 400 and r.json()["error"] == "bad_provider"
 
 
-def test_post_settings_empty_model(client):
-    r = client.post("/settings", json={"model": "  "})
-    assert r.status_code == 400 and r.json()["error"] == "bad_model"
+def test_post_settings_empty_model_means_default(client, llm_calls, fake_keystore, paths):
+    from brain.config import DEFAULT_MODELS
+
+    r = client.post("/settings", json={"model": "  ", "api_key": "k" * 20})
+    assert r.status_code == 200 and r.json()["model"] == DEFAULT_MODELS["openrouter"] == client.cfg.model
+    assert client.get("/settings").json()["default_models"] == DEFAULT_MODELS
+
+
+def test_default_model():
+    from brain.config import DEFAULT_MODELS, DEFAULT_TOML, Config
+
+    assert DEFAULT_MODELS["openrouter"] == "deepseek/deepseek-v4.1-flash-1017"
+    assert Config().model == DEFAULT_MODELS["openrouter"]
+    assert 'model = "deepseek/deepseek-v4.1-flash-1017"' in DEFAULT_TOML
 
 
 def test_post_settings_bad_key(client, llm_calls, fake_keystore, paths):
