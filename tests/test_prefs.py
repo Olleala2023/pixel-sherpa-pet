@@ -21,7 +21,8 @@ def test_roundtrip(tmp_path):
             "dictation_key": "Ctrl+Alt+D", "dictation_mode": "toggle", "dictation_clean": False,
             "dictation_commands": False, "dictation_symbols": False, "dictation_words": "шерпа = Шерпа",
             "dictation_rescue": False, "dictation_hold_through": True, "dictation_chat_apps": "whatsapp",
-            "dictation_chat_enter": True, "dictation_chat_noperiod": True, "dictation_chat_lower": True}
+            "dictation_chat_enter": True, "dictation_chat_noperiod": True, "dictation_chat_lower": True,
+            "speak": False, "speak_voice": "eugene"}
     assert set(mine) == set(prefs.DEFAULTS)
     prefs.save({**mine, "лишнее": 1}, p)
     assert prefs.load(p) == mine
@@ -40,6 +41,15 @@ def test_bad_values_are_dropped(tmp_path):
     p.write_text(json.dumps({"scale": 9, "roaming": "да", "sound": False, "bubble": None, "dictation": 1,
                              "dictation_key": 5, "dictation_mode": "всегда"}), encoding="utf-8")
     assert prefs.load(p) == {**prefs.DEFAULTS, "sound": False}
+
+
+def test_speech_prefs(tmp_path):
+    p = tmp_path / "s.json"
+    assert prefs.load(p)["speak"] is True and prefs.load(p)["speak_voice"] == "xenia"
+    p.write_text(json.dumps({"speak": False, "speak_voice": "eugene"}), encoding="utf-8")
+    assert (prefs.load(p)["speak"], prefs.load(p)["speak_voice"]) == (False, "eugene")
+    p.write_text(json.dumps({"speak": "нет", "speak_voice": "вася"}), encoding="utf-8")
+    assert (prefs.load(p)["speak"], prefs.load(p)["speak_voice"]) == (True, "xenia")
 
 
 def test_save_to_readonly_place_does_not_crash(tmp_path):

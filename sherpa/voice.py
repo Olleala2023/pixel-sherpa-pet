@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import queue
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import wave
 from pathlib import Path
 from tkinter import ttk
 
+log = logging.getLogger("sherpa.voice")
 PROJECT_DIR = Path(__file__).resolve().parent.parent  # корень проекта
 BRAIN_CONFIG = PROJECT_DIR / "brain" / "config.toml"
 SR = 16000
@@ -63,11 +65,12 @@ class BrainClient:
         self.url = brain_url()
         self._start_lock = threading.Lock()
 
-    def _req(self, path: str, data: bytes | None = None, ctype: str = "application/json", timeout: float = 120):
+    def _req(self, path: str, data: bytes | None = None, ctype: str = "application/json", timeout: float = 120,
+             raw: bool = False):
         req = urllib.request.Request(self.url + path, data=data, headers={"Content-Type": ctype})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.load(r)
+                return r.read() if raw else json.load(r)
         except urllib.error.HTTPError as e:
             try:
                 body = json.load(e)
@@ -90,21 +93,31 @@ class BrainClient:
                 return
             exe = Path(sys.executable)
             pyw = exe.with_name("pythonw.exe")
-            proc = subprocess.Popen(
-                [str(pyw if pyw.exists() else exe), "-m", "brain"],
-                cwd=str(PROJECT_DIR),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            t_end = time.monotonic() + 30  # холодный старт с диска бывает ~11 с
+            run = str(pyw if pyw.exists() else exe)
+            log.info("мозг молчит (%s), запускаю: %s -m brain", self.url, run)
+            try:
+                proc = subprocess.Popen(
+                    [run, "-m", "brain"],
+                    cwd=str(PROJECT_DIR),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError as e:
+                log.error("мозг не запустился: %s", e)
+                raise BrainError("brain_down", f"Не смог запустить мозг: {e}") from None
+            t0 = time.monotonic()
+            t_end = t0 + 30  # холодный старт с диска бывает ~11 с
             while time.monotonic() < t_end:
                 time.sleep(0.3)
                 if self.health():
+                    log.info("мозг отвечает через %.1f с", time.monotonic() - t0)
                     return
                 if proc.poll() is not None:  # упал при старте (занят порт, нет пакета…) — не ждём зря
+                    log.error("мозг упал при запуске, код выхода %s (причина — в brain/data/brain.log)", proc.returncode)
                     raise BrainError("brain_down", "Мозг упал при запуске, смотри brain/data/brain.log")
+            log.error("мозг не ответил за 30 с")
             raise BrainError("brain_down", "Мозг не запустился за 30 с, смотри brain/data/brain.log")
 
     def transcribe(self, wav: bytes) -> dict:
@@ -114,6 +127,26 @@ class BrainClient:
     def ask(self, payload: dict) -> dict:
         self.ensure_running()
         return self._req("/ask", json.dumps(payload).encode("utf-8"))
+
+    def speak_warm(self) -> None:
+        """Просит мозг заранее загрузить модель озвучки (ответ сразу, загрузка идёт в фоне мозга).
+        Старый мозг без /speak/warm и любые ошибки — молча: озвучка потом скажет сама."""
+        try:
+            self.ensure_running()
+            self._req("/speak/warm", b"{}", timeout=5)
+        except BrainError:
+            pass
+
+    def speak(self, text: str, speaker: str | None = None) -> bytes:
+        """Озвучка ответа: WAV (48 кГц, моно) голосом Silero. Первый вызов долгий (мозг грузит модель)."""
+        self.ensure_running()
+        payload = {"text": text, **({"speaker": speaker} if speaker else {})}
+        try:
+            return self._req("/speak", json.dumps(payload).encode("utf-8"), timeout=90, raw=True)
+        except BrainError as e:
+            if e.code == "http" and "404" in e.message:  # мозг старой версии без /speak
+                raise BrainError("old_brain", "Мозг старой версии не умеет озвучивать — «Перезапустить мозг» в меню") from None
+            raise
 
     # --- живая запись (/listen): звук порциями, текст по кускам между паузами ---
     def listen_start(self) -> str:
@@ -231,8 +264,15 @@ class Recorder:
         import sounddevice as sd  # лениво: пёс стартует и без пакета
 
         self.chunks = []
-        self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="int16", callback=self._cb)
-        self.stream.start()
+        try:
+            self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="int16", callback=self._cb)
+            self.stream.start()
+        except Exception as e:  # noqa: BLE001 — нет микрофона, занят, запрещён в «Конфиденциальности» Windows
+            from .log import audio_devices
+
+            self.stream = None
+            log.error("микрофон не открылся: %s: %s\nУстройства:\n%s", type(e).__name__, e, audio_devices())
+            raise
         self.t0 = time.monotonic()
 
     def _cb(self, indata, frames, t, status) -> None:  # noqa: ARG002
@@ -282,6 +322,7 @@ class LiveUpload:
                 self._send(b"".join(list(self.rec.chunks)))
         except Exception as e:  # noqa: BLE001 — запись идёт дальше, в конце распознаем целиком
             self.error = e
+            log.warning("живое распознавание не вышло, распознаю после записи: %s", err_text(e))
 
     def _send(self, pcm: bytes) -> None:
         new = pcm[self.sent :]
@@ -327,6 +368,8 @@ class _Worker:
             try:
                 res = fn()
             except Exception as e:  # noqa: BLE001
+                if not isinstance(e, BrainError):  # ожидаемые ответы мозга журнал не засоряют
+                    log.warning("фоновая задача упала: %s", err_text(e), exc_info=(type(e), e, e.__traceback__))
                 self.q.put((on_err, e))
             else:
                 self.q.put((on_ok, res))

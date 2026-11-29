@@ -1,14 +1,14 @@
 """Нейронка: агент Pydantic AI, модель через OpenRouter. Ключ — из keystore (Windows или переменная окружения)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+import httpx
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
@@ -42,6 +42,23 @@ WEB_MAX_USES = 1         # поисков за одно обращение к м
 WEB_MAX_RESULTS = 3      # ссылок за поиск (до 10 входят в цену)
 WEB_MAX_CHARS = 1500     # текста с каждой найденной страницы — меньше токенов
 PAGE_MAX_CHARS = 8000    # «прочитай страницу по ссылке» — не больше
+
+
+def http_get(url: str, *, headers: dict | None = None, proxy: str | None = None,
+             timeout: float = 10.0) -> tuple[int, bytes]:
+    """Синхронный GET к OpenRouter. proxy — socks5h/http URL или None (напрямую).
+    Вынесено, чтобы тесты могли подменить без сети."""
+    try:
+        with httpx.Client(proxy=proxy, timeout=timeout) as client:
+            r = client.get(url, headers=headers or {})
+            return r.status_code, r.content
+    except ImportError as e:
+        # httpx без socksio: SOCKS не заведётся
+        if proxy and "socks" in str(e).lower():
+            raise RuntimeError(
+                'Для SOCKS-прокси установите пакет: pip install "httpx[socks]"'
+            ) from e
+        raise
 
 
 def web_tools(cfg: Config) -> tuple[list, list]:
@@ -83,6 +100,7 @@ class Llm:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._agent: Agent | None = None
+        self._http: httpx.AsyncClient | None = None  # свой клиент, если задан прокси
         self._prices: dict[str, tuple[float, float]] | None = None
 
     def _get_agent(self) -> Agent:
@@ -90,7 +108,16 @@ class Llm:
             key, _src = keystore.get_key(self.cfg.provider)
             if not key:
                 raise NoApiKey()
-            model = OpenRouterModel(self.cfg.model, provider=OpenRouterProvider(api_key=key))
+            proxy = keystore.get_proxy()
+            http_client = None
+            if proxy:
+                # свой AsyncClient: трафик к OpenRouter через SOCKS/HTTP; web_fetch прокси не трогает
+                self._http = httpx.AsyncClient(proxy=proxy)
+                http_client = self._http
+            model = OpenRouterModel(
+                self.cfg.model,
+                provider=OpenRouterProvider(api_key=key, http_client=http_client),
+            )
             settings = OpenRouterModelSettings(
                 openrouter_usage={"include": True},
                 openrouter_reasoning={"enabled": False},  # справке рассуждения не нужны: дешевле и предсказуемее
@@ -109,33 +136,53 @@ class Llm:
         return self._agent
 
     def reset(self) -> None:
-        """Сменились провайдер, модель или ключ — агент соберётся заново при следующем вопросе."""
+        """Сменились провайдер, модель, ключ или прокси — агент соберётся заново при следующем вопросе."""
         self._agent = None
+        old, self._http = self._http, None
+        if old is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                asyncio.run(old.aclose())
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            loop.create_task(old.aclose())
 
-    def _load_prices(self) -> dict[str, tuple[float, float]]:
+    def _load_prices(self, proxy: str | None = None) -> dict[str, tuple[float, float]]:
         if self._prices is None:
-            with urllib.request.urlopen(PRICES_URL, timeout=10) as r:
-                data = json.load(r)["data"]
+            if proxy is None:
+                proxy = keystore.get_proxy()
+            code, body = http_get(PRICES_URL, proxy=proxy)
+            if code != 200:
+                raise RuntimeError(f"прайс OpenRouter: HTTP {code}")
+            data = json.loads(body)["data"]
             self._prices = {m["id"]: (float(m["pricing"]["prompt"]), float(m["pricing"]["completion"])) for m in data}
         return self._prices
 
-    def check(self, model: str, key: str | None) -> dict:
+    def check(self, model: str, key: str | None, proxy: str | None = None) -> dict:
         """Бесплатная проверка без вопроса к модели: есть ли такая модель в OpenRouter и принят ли ключ.
+        proxy — URL для этой проверки (уже разрешённый сервером); None = без прокси.
         Значения: True / False / None (не проверил — нет связи)."""
         out = {"model_ok": None, "key_ok": None}
         try:
             self._prices = None
-            out["model_ok"] = model in self._load_prices()
+            out["model_ok"] = model in self._load_prices(proxy=proxy)
         except Exception as e:  # noqa: BLE001
             log.warning("не проверил модель: %s", type(e).__name__)
         if key:
-            req = urllib.request.Request(KEY_URL, headers={"Authorization": f"Bearer {key}"})
             try:
-                with urllib.request.urlopen(req, timeout=10):
+                code, _body = http_get(KEY_URL, headers={"Authorization": f"Bearer {key}"}, proxy=proxy)
+                if code in (401, 403):
+                    out["key_ok"] = False
+                    log.warning("проверка ключа: HTTP %s", code)
+                elif 200 <= code < 300:
                     out["key_ok"] = True
-            except urllib.error.HTTPError as e:
-                out["key_ok"] = False if e.code in (401, 403) else None
-                log.warning("проверка ключа: HTTP %s", e.code)
+                else:
+                    out["key_ok"] = None
+                    log.warning("проверка ключа: HTTP %s", code)
             except Exception as e:  # noqa: BLE001
                 log.warning("не проверил ключ: %s", type(e).__name__)
         return out

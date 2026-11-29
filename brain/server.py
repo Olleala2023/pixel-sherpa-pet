@@ -15,12 +15,13 @@ import json
 
 import numpy as np
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 
 from . import keystore
 from . import llm as llm_mod
 from . import stt as stt_mod
+from . import tts as tts_mod
 from .tools import cut_clip
 from .config import AUDIO_DIR, DB_PATH, DEFAULT_MODELS, DEFAULT_SYSTEM_PROMPT, PROVIDERS, Config, save_settings
 from .db import Db
@@ -52,11 +53,18 @@ def with_attachment(question: str, attachment: str | None) -> tuple[str, int]:
     return f"{question}\n\n{ATTACH_HEAD}\n<<<\n{cut_clip(text)}\n>>>", len(text)
 
 
+class SpeakIn(BaseModel):
+    text: str = Field(max_length=20000)
+    speaker: str | None = None  # None — голос из config.toml ([tts] speaker)
+
+
 class SettingsIn(BaseModel):
     provider: str = "openrouter"
     model: str
     api_key: str | None = None  # пусто — ключ не меняем
     clear_key: bool = False  # удалить сохранённый в Windows ключ
+    proxy: str | None = None  # пусто — прокси не меняем; URL вида socks5h://user:pass@host:port
+    clear_proxy: bool = False  # удалить сохранённый прокси
     system_prompt: str | None = None  # None — не менять; пустая строка — вернуть стандартный
 
 
@@ -72,6 +80,10 @@ class Brain:
         self.stt = stt_mod.Stt(cfg)
         self.llm = llm_mod.Llm(cfg)
         self.stt_lock = asyncio.Lock()
+        self.tts = tts_mod.Tts(cfg)
+        self.tts_lock = asyncio.Lock()
+        self.tts_warming = False
+        self.bg_tasks: set[asyncio.Task] = set()  # фоновые задачи (прогрев): ссылка нужна, иначе их соберёт сборщик мусора
         self.live: dict[str, stt_mod.LiveSession] = {}  # живые записи: /listen
         self.last_request = time.monotonic()
         self.should_exit = None  # колбэк из __main__: остановить uvicorn
@@ -96,7 +108,9 @@ class Brain:
                     self.live.pop(lid, None)
             if not self.stt_lock.locked() and not self.live:
                 self.stt.maybe_unload()
-            idle = time.monotonic() - self.last_request
+            if not self.tts_lock.locked():
+                self.tts.maybe_unload()
+            idle =time.monotonic() - self.last_request
             if self.cfg.brain_idle_exit_s > 0 and idle > self.cfg.brain_idle_exit_s and self.should_exit:
                 log.info("нет запросов %.0f с — выхожу", idle)
                 self.should_exit()
@@ -127,6 +141,8 @@ def create_app(cfg: Config) -> FastAPI:
             "stt_loaded": brain.stt.loaded,
             "stt_model": brain.stt.model_name,
             "vad": brain.stt.vad_ok,
+            "tts_ready": cfg.tts_enabled and brain.tts.model_exists,  # озвучка включена и модель на месте
+            "tts_loaded": brain.tts.loaded,
             "model": cfg.model,
             "pid": os.getpid(),
         }
@@ -358,6 +374,60 @@ def create_app(cfg: Config) -> FastAPI:
 
         return StreamingResponse(lines(), media_type="application/x-ndjson")
 
+    @app.post("/speak")
+    async def speak(body: SpeakIn):
+        """Текст → WAV (48 кГц, 16 бит, моно) голосом Silero. Разметка, ссылки и эмодзи из текста убираются,
+        длинное обрезается по концу предложения (tts_max_chars)."""
+        brain.touch()
+        if not cfg.tts_enabled:
+            raise ApiError(503, "tts_off", "Озвучка выключена в brain/config.toml (раздел [tts], enabled = false).")
+        speaker = body.speaker or cfg.tts_speaker
+        if speaker not in tts_mod.ALL_SPEAKERS:
+            raise ApiError(400, "bad_speaker", f"Нет голоса «{speaker}». Есть: {', '.join(tts_mod.ALL_SPEAKERS)}.")
+        text = tts_mod.cut_for_speech(tts_mod.prepare_text(body.text), cfg.tts_max_chars)
+        if not text:
+            raise ApiError(400, "empty_text", "Нечего озвучивать.")
+        t0 = time.perf_counter()
+        try:
+            async with brain.tts_lock:
+                wav = await asyncio.to_thread(brain.tts.synthesize, text, speaker)
+        except tts_mod.TtsUnavailable as e:
+            raise ApiError(503, e.code, e.message)
+        except Exception as e:  # noqa: BLE001
+            log.exception("ошибка озвучки")
+            raise ApiError(500, "tts_failed", f"Озвучка сломалась: {type(e).__name__}")
+        brain.touch()
+        ms = int((time.perf_counter() - t0) * 1000)
+        log.info("озвучено %d знаков голосом %s за %d мс", len(text), speaker, ms)
+        return Response(wav, media_type="audio/wav", headers={"X-Synth-Ms": str(ms)})
+
+    @app.post("/speak/warm")
+    async def speak_warm():
+        """Прогрев озвучки: грузит модель в фоне и сразу отвечает (пёс зовёт, когда человек начал записывать вопрос,
+        так что к ответу модель уже в памяти). Нет модели или PyTorch — молча, ошибку увидит /speak."""
+        brain.touch()
+        if not cfg.tts_enabled:
+            return {"ok": False, "loaded": False}
+        if brain.tts.loaded:
+            brain.tts.last_used = time.monotonic()
+        elif not brain.tts_warming:
+            brain.tts_warming = True
+
+            async def warm() -> None:
+                try:
+                    async with brain.tts_lock:
+                        await asyncio.to_thread(brain.tts.ensure_loaded)
+                except tts_mod.TtsUnavailable as e:
+                    log.info("прогрев озвучки: %s", e.message)
+                except Exception:  # noqa: BLE001
+                    log.exception("прогрев озвучки")
+                finally:
+                    brain.tts_warming = False
+
+            brain.bg_tasks.add(task := asyncio.create_task(warm()))
+            task.add_done_callback(brain.bg_tasks.discard)
+        return {"ok": True, "loaded": brain.tts.loaded}
+
     @app.post("/shutdown")
     async def shutdown():
         """Перезапуск из меню пса: мозг выходит, пёс поднимет его заново со свежим конфигом и кодом."""
@@ -369,15 +439,17 @@ def create_app(cfg: Config) -> FastAPI:
     def settings_view() -> dict:
         key, src = keystore.get_key(cfg.provider)
         hint = ("…" + key[-4:]) if key and len(key) >= 12 else ("•••" if key else None)  # ключ целиком не отдаём
+        proxy = keystore.get_proxy()
         return {"provider": cfg.provider, "providers": PROVIDERS, "model": cfg.model, "default_models": DEFAULT_MODELS,
-                "key_source": src, "key_hint": hint, "system_prompt": cfg.system_prompt, "default_system_prompt": DEFAULT_SYSTEM_PROMPT}
+                "key_source": src, "key_hint": hint, "proxy_hint": keystore.mask_proxy(proxy),
+                "system_prompt": cfg.system_prompt, "default_system_prompt": DEFAULT_SYSTEM_PROMPT}
 
     @app.get("/settings")
     async def get_settings():
         return settings_view()
 
-    def _validated(body: SettingsIn) -> tuple[str, str, str | None, str | None]:
-        """(провайдер, модель, новый ключ, ключ для проверки) или ApiError."""
+    def _validated(body: SettingsIn) -> tuple[str, str, str | None, str | None, str | None, str | None]:
+        """(провайдер, модель, новый ключ, ключ для проверки, новый прокси, прокси для проверки) или ApiError."""
         provider = body.provider.strip()
         model = body.model.strip() or DEFAULT_MODELS.get(provider, "")  # пустое поле — модель по умолчанию
         new_key = (body.api_key or "").strip() or None
@@ -391,23 +463,35 @@ def create_app(cfg: Config) -> FastAPI:
             check_key = os.environ.get(keystore.ENV.get(provider, ""), "") or None
         else:
             check_key = keystore.get_key(provider)[0]
-        return provider, model, new_key, check_key
+        new_proxy = (body.proxy or "").strip() or None
+        if new_proxy:
+            try:
+                new_proxy = keystore.validate_proxy(new_proxy)
+            except ValueError as e:
+                raise ApiError(400, "bad_proxy", str(e)) from e
+        if new_proxy:
+            check_proxy = new_proxy
+        elif body.clear_proxy:
+            check_proxy = None
+        else:
+            check_proxy = keystore.get_proxy()
+        return provider, model, new_key, check_key, new_proxy, check_proxy
 
     @app.post("/settings/check")
     async def check_settings(body: SettingsIn):
         """Проверка подключения без сохранения: есть ли модель и принят ли ключ (введённый или сохранённый)."""
         brain.touch()
-        _provider, model, _new, check_key = _validated(body)
-        res = await asyncio.to_thread(brain.llm.check, model, check_key)
+        _provider, model, _new, check_key, _np, check_proxy = _validated(body)
+        res = await asyncio.to_thread(brain.llm.check, model, check_key, check_proxy)
         res["has_key"] = bool(check_key)
         return res
 
     @app.post("/settings")
     async def post_settings(body: SettingsIn):
-        """Проверяет модель и ключ (бесплатно, без вопроса к модели) и сохраняет. Ключ — только в Windows."""
+        """Проверяет модель и ключ (бесплатно, без вопроса к модели) и сохраняет. Ключ и прокси — только в Windows."""
         brain.touch()
-        provider, model, new_key, check_key = _validated(body)
-        res = await asyncio.to_thread(brain.llm.check, model, check_key)
+        provider, model, new_key, check_key, new_proxy, check_proxy = _validated(body)
+        res = await asyncio.to_thread(brain.llm.check, model, check_key, check_proxy)
         if res["key_ok"] is False:
             raise ApiError(400, "bad_key", "OpenRouter не принял ключ — проверь, что вставил его целиком.")
         if res["model_ok"] is False:
@@ -416,6 +500,10 @@ def create_app(cfg: Config) -> FastAPI:
             keystore.delete_key(provider)
         if new_key:
             keystore.set_key(provider, new_key)
+        if body.clear_proxy:
+            keystore.delete_proxy()
+        if new_proxy:
+            keystore.set_proxy(new_proxy)
         prompt = None
         if body.system_prompt is not None:
             prompt = body.system_prompt.strip() or DEFAULT_SYSTEM_PROMPT
@@ -426,8 +514,9 @@ def create_app(cfg: Config) -> FastAPI:
         if prompt is not None:
             cfg.system_prompt = prompt
         brain.llm.reset()
-        log.info("настройки: провайдер %s, модель %s, ключ %s, промпт %s", provider, model,
+        log.info("настройки: провайдер %s, модель %s, ключ %s, прокси %s, промпт %s", provider, model,
                  "новый" if new_key else ("удалён" if body.clear_key else "прежний"),
+                 "новый" if new_proxy else ("удалён" if body.clear_proxy else "прежний"),
                  "прежний" if prompt is None else f"{len(prompt)} знаков")
         out = settings_view()
         out["checked"] = res

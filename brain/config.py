@@ -54,6 +54,15 @@ threshold = 0.4
 min_silence_s = 0.8
 min_speech_s = 0.25
 max_speech_s = 20
+
+[tts]
+# Озвучка ответов (Silero v5, нужен PyTorch и модель: python tools/download_tts.py).
+enabled = true
+model = "models/silero/v5_ru.pt"   # относительно папки brain/
+speaker = "xenia"                  # xenia, eugene, kseniya, baya, aidar; пёс выбирает голос сам (меню)
+threads = 4
+idle_unload_s = 300                # выгрузить модель из памяти после простоя
+max_chars = 900                    # длиннее не читаем: обрезаем по концу предложения
 '''
 
 
@@ -87,6 +96,12 @@ class Config:
     gigaam_tokens: Path = field(default_factory=Path)
     gigaam_threads: int = 4
     vad: VadCfg = field(default_factory=lambda: VadCfg(BRAIN_DIR / "models" / "silero_vad.onnx"))
+    tts_enabled: bool = True
+    tts_model: Path = field(default_factory=lambda: BRAIN_DIR / "models" / "silero" / "v5_ru.pt")
+    tts_speaker: str = "xenia"
+    tts_threads: int = 4
+    tts_idle_unload_s: float = 300
+    tts_max_chars: int = 900
 
 
 def save_settings(provider: str, model: str, path: Path | None = None, system_prompt: str | None = None) -> None:
@@ -150,6 +165,13 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
         min_speech_s=float(v.get("min_speech_s", 0.25)),
         max_speech_s=float(v.get("max_speech_s", 20)),
     )
+    t = raw.get("tts", {})
+    cfg.tts_enabled = bool(t.get("enabled", True))
+    cfg.tts_model = _abs(t.get("model", "models/silero/v5_ru.pt"))
+    cfg.tts_speaker = str(t.get("speaker", "xenia"))
+    cfg.tts_threads = int(t.get("threads", 4))
+    cfg.tts_idle_unload_s = float(t.get("idle_unload_s", 300))
+    cfg.tts_max_chars = int(t.get("max_chars", 900))
     DATA_DIR.mkdir(exist_ok=True)
     AUDIO_DIR.mkdir(exist_ok=True)
     return cfg

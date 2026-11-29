@@ -484,6 +484,7 @@ class VoiceWindow(CardWindow):
         self.session_id: str | None = None
         self.last_answer = ""
         self.stt_meta: dict = {}
+        self.voice_q = False
         self.busy = False
         self.has_messages = False
 
@@ -634,6 +635,8 @@ class VoiceWindow(CardWindow):
             self.stop_record()
             return
         try:
+            self.pet.stop_speech()  # микрофон не должен услышать пса
+            self.pet.speech_warm()  # пока человек говорит, мозг грузит модель озвучки
             self.rec.start()
         except Exception as e:  # noqa: BLE001
             self.set_subtitle(err_text(e), True)
@@ -696,6 +699,10 @@ class VoiceWindow(CardWindow):
             self.set_subtitle("Сначала запиши или напиши вопрос", True)
             return
         payload = {"session_id": self.session_id, "question": question, "source": "pet", **self.stt_meta}
+        self.voice_q = bool(self.stt_meta.get("audio_id"))  # вопрос из записи — ответ озвучиваем
+        self.pet.stop_speech()
+        if self.voice_q:
+            self.pet.speech_begin()
         self.stt_meta = {}
         self.append("you", question)
         self._set_question("")
@@ -716,6 +723,8 @@ class VoiceWindow(CardWindow):
     def _on_delta(self, t: str) -> None:
         if not self.busy:
             return
+        if self.voice_q:
+            self.pet.speech_feed(t)
         self.partial += t
         if self.flush_job is None:
             self.flush_job = self.after(150, self._flush)
@@ -748,6 +757,8 @@ class VoiceWindow(CardWindow):
         self._pose(None)
         self.set_pose("wave")
         self.pet.hold_pose("wave", 3.0)
+        if self.voice_q:
+            self.pet.speech_end(self.last_answer)
         self.set_subtitle("Ответил · можно спросить ещё")
         cost = r.get("cost_usd")
         cost_s = f"${cost:.5f}" if isinstance(cost, (int, float)) else "$?"
@@ -756,6 +767,7 @@ class VoiceWindow(CardWindow):
 
     def _on_error(self, e: Exception) -> None:
         self.set_busy(False)
+        self.pet.stop_speech()  # ответ оборвался — недочитанное не нужно
         self._pose(None)
         self.set_subtitle(err_text(e), True)
 
@@ -1038,6 +1050,33 @@ class SettingsWindow(CardWindow):
         self._link_line("Где взять — ", "openrouter.ai/keys", "https://openrouter.ai/keys", parent=row)
         self.del_link = LinkButton(row, "Удалить сохранённый ключ", self.clear_key)
 
+        # Прокси: по кнопке открывается поле, потом прячется; URL с паролем — в keyring, не в config
+        self.proxy_hint: str | None = None
+        self._proxy_open = False
+        self._proxy_ph = False
+        self._proxy_eye_open = False
+        self._proxy_clear = False  # «Удалить» до сохранения
+        proxy_row = tk.Frame(self.body, bg=C["card"])
+        proxy_row.pack(fill="x", pady=(12, 0))
+        self.proxy_toggle = LinkButton(proxy_row, "Прокси…", self._toggle_proxy)
+        self.proxy_toggle.pack(side="left", padx=0)
+        self.proxy_status = tk.Label(proxy_row, text="", bg=C["card"], fg=C["soft"], font=(UI, 8))
+        self.proxy_status.pack(side="left", padx=(8, 0))
+        self.proxy_slot = tk.Frame(self.body, bg=C["card"])  # место в порядке виджетов: поле pack/forget сюда
+        self.proxy_slot.pack(fill="x")
+        self.proxy_box = tk.Frame(self.proxy_slot, bg=C["card"])
+        self._label_in(self.proxy_box, "Прокси OpenRouter")
+        self.proxy = self._entry_in(self.proxy_box, show="•", eye="proxy")
+        self.proxy.bind("<FocusIn>", self._proxy_ph_off)
+        self.proxy.bind("<FocusOut>", self._proxy_ph_on)
+        self.proxy_info = tk.Label(self.proxy_box, text="Только для OpenRouter. Пример: socks5h://логин:пароль@хост:порт",
+                                   bg=C["card"], fg=C["soft"], font=(UI, 8), anchor="w", justify="left", width=1,
+                                   wraplength=self.WIDTH - 2 * INSET - 4)
+        self.proxy_info.pack(fill="x", pady=(4, 0))
+        prow = tk.Frame(self.proxy_box, bg=C["card"])
+        prow.pack(fill="x")
+        self.proxy_del = LinkButton(prow, "Удалить прокси", self.clear_proxy)
+
         self._label("Характер (как отвечает Шерпа)")
         self.prompt = tk.Text(self.body, height=4, wrap="word", font=(UI, 9), bg=C["white"], fg=C["ink"],
                               relief="flat", bd=0, highlightthickness=0, insertbackground=C["blue_dk"], undo=True)
@@ -1085,27 +1124,34 @@ class SettingsWindow(CardWindow):
 
     # --- поля ---
     def _label(self, text):
-        tk.Label(self.body, text=text.upper(), bg=C["card"], fg=C["muted"], font=(UI_SB, 8),
+        self._label_in(self.body, text)
+
+    def _label_in(self, parent, text):
+        tk.Label(parent, text=text.upper(), bg=C["card"], fg=C["muted"], font=(UI_SB, 8),
                  anchor="w").pack(fill="x", pady=(12, 4))
 
     def _entry(self, show=None, eye=False) -> tk.Entry:
-        e = tk.Entry(self.body, font=(UI, 10), bg=C["white"], fg=C["ink"], relief="flat", bd=0,
+        return self._entry_in(self.body, show=show, eye=eye)
+
+    def _entry_in(self, parent, show=None, eye=False) -> tk.Entry:
+        e = tk.Entry(parent, font=(UI, 10), bg=C["white"], fg=C["ink"], relief="flat", bd=0,
                      highlightthickness=0, insertbackground=C["blue_dk"], show=show or "")
-        box = Panel(self.body, C["white"], C["card"], r=10, outline=C["border"], inner=e, pad=8, height=36)
+        box = Panel(parent, C["white"], C["card"], r=10, outline=C["border"], inner=e, pad=8, height=36)
         e.lift(box)
         box.pack(fill="x")
         e.bind("<Button-1>", lambda ev: self.focus_force())
         e.bind("<Return>", lambda ev: self.save())
         clipboard_keys(e)
-        if eye:  # глазок справа в поле: показать/скрыть набранный ключ
+        if eye:  # глазок справа: ключ API или прокси
+            cmd = self._toggle_proxy_eye if eye == "proxy" else self._toggle_eye
             b = IconButton(box, I_EYE, size=26, bg=C["white"], fg=C["soft"], hover=C["hover"],
-                           parent_bg=C["white"], icon_size=10, command=self._toggle_eye)
+                           parent_bg=C["white"], icon_size=10, command=cmd)
 
             def draw(ev):
                 box._draw(ev)
                 box.itemconfig("inner", width=ev.width - 16 - 30)
                 box.delete("eye")
-                box.create_window(ev.width - 5, ev.height / 2, window=b, anchor="e", tags="eye")
+                box.create_window(ev.width - 5, ev.height / 2, image=b, anchor="e", tags="eye")
 
             box.bind("<Configure>", draw)
         return e
@@ -1131,6 +1177,8 @@ class SettingsWindow(CardWindow):
         self.model.delete(0, "end")
         self.model.insert(0, st.get("model", "") or self.default_models.get(self._provider_id(), ""))
         self._key_state(st.get("key_source"), st.get("key_hint"))
+        self._proxy_clear = False
+        self._proxy_state(st.get("proxy_hint"))
         if "system_prompt" in st:
             self.prompt_loaded = True
             self.default_prompt = st.get("default_system_prompt") or ""
@@ -1225,9 +1273,71 @@ class SettingsWindow(CardWindow):
         name = self.provider.get()
         return next((k for k, v in self.providers.items() if v == name), "openrouter")
 
-    def _payload(self, clear_key: bool = False) -> dict:
+
+    def _toggle_proxy(self) -> None:
+        self._proxy_open = not self._proxy_open
+        if self._proxy_open:
+            self.proxy_box.pack(fill="x")
+            self.proxy_toggle.config(text="Скрыть прокси")
+            self._proxy_ph_on()
+            if self.proxy_hint and not self._proxy_clear:
+                self.proxy_del.pack(side="right")
+            else:
+                self.proxy_del.pack_forget()
+        else:
+            self.proxy_box.pack_forget()
+            self.proxy_toggle.config(text="Прокси…")
+        self.fit()
+
+    def _proxy_clear_field(self) -> None:
+        self.proxy.delete(0, "end")
+        self._proxy_ph = False
+        self.proxy.config(fg=C["ink"], show="" if self._proxy_eye_open else "•")
+
+    def _proxy_ph_on(self, _e=None) -> None:
+        if self.proxy_hint and not self._proxy_clear and not self._proxy_ph and not self.proxy.get():
+            self.proxy.config(fg=C["soft"], show="")
+            self.proxy.insert(0, f"Прокси задан · {self.proxy_hint}")
+            self._proxy_ph = True
+
+    def _proxy_ph_off(self, _e=None) -> None:
+        if self._proxy_ph:
+            self._proxy_clear_field()
+
+    def _proxy_value(self) -> str:
+        return "" if self._proxy_ph else self.proxy.get().strip()
+
+    def _toggle_proxy_eye(self) -> None:
+        self._proxy_eye_open = not self._proxy_eye_open
+        if not self._proxy_ph:
+            self.proxy.config(show="" if self._proxy_eye_open else "•")
+
+    def _proxy_state(self, hint: str | None) -> None:
+        self.proxy_hint = hint
+        if hint and not self._proxy_clear:
+            self.proxy_status.config(text=f"задан · {hint}", fg=C["green"])
+        else:
+            self.proxy_status.config(text="не задан — напрямую", fg=C["soft"])
+        if self._proxy_ph:
+            self._proxy_clear_field()
+        if self._proxy_open:
+            if hint and not self._proxy_clear:
+                self.proxy_del.pack(side="right")
+                self._proxy_ph_on()
+            else:
+                self.proxy_del.pack_forget()
+
+    def clear_proxy(self) -> None:
+        self._proxy_clear_field()
+        self._proxy_clear = True
+        self.proxy_hint = None
+        self.proxy_del.pack_forget()
+        self.save(clear_proxy=True)
+
+    def _payload(self, clear_key: bool = False, clear_proxy: bool = False) -> dict:
         p = {"provider": self._provider_id(), "model": self.model.get().strip(),
-             "api_key": self._key_value() or None, "clear_key": clear_key}
+             "api_key": self._key_value() or None, "clear_key": clear_key,
+             "proxy": self._proxy_value() or None, "clear_proxy": clear_proxy or self._proxy_clear}
         if self.prompt_loaded:
             p["system_prompt"] = self.prompt.get("1.0", "end").strip()
         return p
@@ -1266,10 +1376,10 @@ class SettingsWindow(CardWindow):
         text, good = self._verdict(chk, bool(chk.get("has_key")))
         self.set_subtitle(f"Проверка: {text}", error=not good, ok=good)
 
-    def save(self, clear_key: bool = False) -> None:
+    def save(self, clear_key: bool = False, clear_proxy: bool = False) -> None:
         if not self.save_btn.enabled:
             return
-        payload = self._payload(clear_key)
+        payload = self._payload(clear_key, clear_proxy=clear_proxy)
         self._busy(True)
         self.set_subtitle("Проверяю в OpenRouter…")
         self.worker.run(lambda: self.client.save_settings(payload), self._on_saved, self._on_error)
@@ -1282,6 +1392,9 @@ class SettingsWindow(CardWindow):
         self._busy(False)
         self._key_clear()
         self._key_state(st.get("key_source"), st.get("key_hint"))
+        self._proxy_clear = False
+        self._proxy_clear_field()
+        self._proxy_state(st.get("proxy_hint"))
         if self.prompt_loaded and "system_prompt" in st:  # пустое стало стандартным — покажем, что сохранилось
             self.prompt.delete("1.0", "end")
             self.prompt.insert("1.0", st["system_prompt"])

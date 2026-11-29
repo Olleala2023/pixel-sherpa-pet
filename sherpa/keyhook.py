@@ -16,10 +16,13 @@ RegisterHotKey (hotkey.py) не умеет ни одиночный модифи�
 from __future__ import annotations
 
 import ctypes
+import logging
 import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
+
+log = logging.getLogger("sherpa.keyhook")
 
 MARK = 0x53485250  # «SHRP»: наши SendInput (вставка, подмена Alt) хук пропускает
 MASK_KEY = 0xE8  # неназначенная клавиша: Windows видит «Alt+что-то», а не одиночный Alt
@@ -411,7 +414,10 @@ class KeyHook:
         self._ready = threading.Event()
         self.user32 = None
         self.rearmed_at = time.monotonic()
-        self._thread = threading.Thread(target=self._run, daemon=True, name="keyhook")
+        self.events = 0  # сколько нажатий видел хук — по нему отличаем «хук мёртв» от «никто не нажимал»
+        self.hook_errors = 0
+        self._last_ok: bool | None = None
+        self._thread =threading.Thread(target=self._run, daemon=True, name="keyhook")
         self._thread.start()
         self._ready.wait(2)
 
@@ -419,14 +425,22 @@ class KeyHook:
         if self._hook:
             self.user32.UnhookWindowsHookEx(self._hook)
         self._hook = self.user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
+        err = ctypes.get_last_error() if not self._hook else 0
         self.ok = bool(self._hook)
         self.rearmed_at = time.monotonic()
+        if self.ok != self._last_ok:  # пишем только перемены: раз в 2 минуты хук ставится заново
+            self._last_ok = self.ok
+            if self.ok:
+                log.info("хук клавиатуры стоит")
+            else:
+                log.error("хук клавиатуры не встал: SetWindowsHookEx вернул ошибку %d", err)
 
     def _run(self) -> None:
         try:
             self.user32 = _user32()
             k32 = ctypes.windll.kernel32
-        except (AttributeError, OSError):  # не Windows
+        except (AttributeError, OSError) as e:  # не Windows
+            log.error("хук клавиатуры: нет user32/kernel32 (%s)", e)
             self._ready.set()
             return
         self._tid = k32.GetCurrentThreadId()
@@ -443,6 +457,7 @@ class KeyHook:
     def _cb(self, code, wparam, lparam):
         try:
             if code == 0:
+                self.events += 1
                 k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 if not (k.flags & LLKHF_INJECTED and k.dwExtraInfo == MARK):
                     vk, scan = k.vkCode, k.scanCode
@@ -456,8 +471,10 @@ class KeyHook:
                                   key_input(vk, True, scan, bool(k.flags & LLKHF_EXTENDED))]
                             if send_keys(self.user32, ev) == len(ev):
                                 return 1
-        except Exception:  # noqa: BLE001 — исключение в хуке нельзя выпускать: клавиатура встанет
-            pass
+        except Exception as e:  # noqa: BLE001 — исключение в хуке нельзя выпускать: клавиатура встанет
+            self.hook_errors += 1
+            if self.hook_errors <= 3:  # первые три с трейсбэком, дальше не засоряем журнал и не тормозим хук
+                log.error("исключение в хуке клавиатуры", exc_info=(type(e), e, e.__traceback__))
         return self.user32.CallNextHookEx(None, code, wparam, lparam)
 
     def rearm(self) -> None:

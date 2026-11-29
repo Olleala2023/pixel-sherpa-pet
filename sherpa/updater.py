@@ -35,8 +35,9 @@ VERSION_FILE = ".sherpa-version"
 STATE_FILE = "sherpa-update.json"  # когда проверяли в последний раз (автопроверка раз в сутки)
 UA = "sherpa-pet-updater"
 # что обновление ZIP не перезаписывает, даже если такое окажется в архиве
-PROTECTED = (".venv", ".git", "brain/data", "brain/config.toml", "brain/models/gigaam-v3-e2e", VERSION_FILE,
-             STATE_FILE, "sherpa-state.txt", "sherpa-settings.json")
+PROTECTED = (".venv", ".git", "brain/data", "brain/config.toml", "brain/models/gigaam-v3-e2e", "brain/models/silero",
+             VERSION_FILE,
+             STATE_FILE, "sherpa-state.txt", "sherpa-settings.json", "sherpa-pet.log", "sherpa-pet.log.1", "sherpa-pet.log.2")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 

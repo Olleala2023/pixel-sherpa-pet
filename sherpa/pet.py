@@ -11,6 +11,7 @@
 """
 import ctypes
 from ctypes import wintypes
+import logging
 import math
 from pathlib import Path
 import random
@@ -29,6 +30,7 @@ from . import prefs
 from .smooth import upscale
 from .sprites import H, W, draw_chibi_frame
 
+log = logging.getLogger("sherpa.pet")
 TRANSPARENT_HEX = "#010203"
 ROOT = Path(__file__).resolve().parent.parent  # корень проекта
 STATE_FILE = ROOT / "sherpa-state.txt"
@@ -209,11 +211,14 @@ class SherpaDesktopPet:
         self.reminders: list[dict] = []  # {"at": time.time(), "text", "job"} — ставит нейронка (brain/tools.py)
         self.restarting = False
         self.updating = False
+        self.speaker = None  # озвучка ответов (speech.py), создаётся при первой надобности
+        self.speech_warned = False  # про поломку озвучки говорим один раз за запуск
         try:
             from .hotkey import GlobalHotkey
 
             self.hotkey = GlobalHotkey()  # Ctrl+Alt+Space — спросить, не трогая мышь
-        except Exception:  # noqa: BLE001 — не Windows или клавиша занята: живём без неё
+        except Exception as e:  # noqa: BLE001 — не Windows или клавиша занята: живём без неё
+            log.warning("горячая клавиша Ctrl+Alt+Space не взята: %s", e)
             self.hotkey = None
         # диктовка (dictation.py): зажал левый Alt — говоришь — отпустил, текст встаёт под курсор
         self.dictation = None
@@ -222,8 +227,14 @@ class SherpaDesktopPet:
             from .dictation import Dictation
 
             self.dictation = Dictation(self, self._client())
-        except Exception:  # noqa: BLE001 — нет numpy/sounddevice или не Windows: без диктовки
+        except Exception as e:  # noqa: BLE001 — нет numpy/sounddevice или не Windows: без диктовки
+            log.error("диктовка не загрузилась", exc_info=(type(e), e, e.__traceback__))
             self.dictation = None
+            from .voice import err_text
+
+            self.root.after(3000, lambda t=err_text(e): self._say(
+                "Диктовка не загрузилась", f"{t} · меню → «Отчёт для поддержки…»", 30.0))
+        self.root.report_callback_exception = self._tk_error
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
@@ -267,6 +278,7 @@ class SherpaDesktopPet:
         self.menu.add_cascade(label="Напоминания", menu=self.reminders_menu)
         self.menu.add_command(label="Перезапустить мозг", command=self.restart_brain)
         self.menu.add_command(label="Проверить обновления", command=self.check_updates)
+        self.menu.add_command(label="Отчёт для поддержки…", command=self.make_report)
         self.menu.add_separator()
         # галочки показывают, что включено сейчас
         self.var_roam = tk.BooleanVar(self.root, value=self.roaming)
@@ -277,6 +289,15 @@ class SherpaDesktopPet:
         self.menu.add_checkbutton(label="Звуки", variable=self.var_sound, command=self.toggle_sound)
         self.menu.add_checkbutton(label="Отвечать облачком (без окна)", variable=self.var_bubble,
                                   command=self.save_prefs)
+        self.var_speak = tk.BooleanVar(self.root, value=self.prefs["speak"])
+        self.var_voice = tk.StringVar(self.root, value=self.prefs["speak_voice"])
+        self.menu.add_checkbutton(label="Озвучивать ответы на голосовые", variable=self.var_speak,
+                                  command=self.toggle_speak)
+        voice_menu = tk.Menu(self.menu, tearoff=0)
+        for v, label in (("xenia", "Ксения (xenia)"), ("eugene", "Евгений (eugene)")):
+            voice_menu.add_radiobutton(label=label, variable=self.var_voice, value=v,
+                                       command=lambda v=v: self.change_voice(v))
+        self.menu.add_cascade(label="Голос озвучки", menu=voice_menu)
         size_menu = tk.Menu(self.menu, tearoff=0)
         for s, label in ((2, "Мелкий (2x)"), (3, "Средний (3x)"), (4, "Крупный (4x, сглаженный)"),
                          (5, "Очень крупный (5x, сглаженный)")):
@@ -284,7 +305,96 @@ class SherpaDesktopPet:
                                       command=lambda sc=s: self.change_scale(sc))
         self.menu.add_cascade(label="Размер", menu=size_menu)
         self.menu.add_separator()
-        self.menu.add_command(label="Закрыть Шерпу", command=self.root.destroy)
+        self.menu.add_command(label="Закрыть Шерпу", command=self.quit)
+
+    def _tk_error(self, exc, val, tb):
+        """Ошибка в обработчике Tk: раньше под pythonw пропадала, теперь — в журнал."""
+        log.error("ошибка в обработчике Tk", exc_info=(exc, val, tb))
+
+    def make_report(self):
+        """Меню → «Отчёт для поддержки…»: zip с журналами на рабочем столе, показываем его в проводнике."""
+        from . import log as slog
+        from .voice import _Worker, err_text
+
+        self._say("Собираю отчёт…", "", 30.0)
+        w = _Worker(self.root)
+        status = self.dictation.status() if self.dictation is not None else "не загружена"
+        prefs_now = dict(self.prefs)
+
+        def done(path):
+            w.alive = False
+            try:
+                import subprocess
+
+                subprocess.Popen(["explorer", f"/select,{path}"])
+            except OSError:
+                pass
+            self._say("Отчёт готов ✓", f"{path.name} — пришлите этот файл разработчику", 30.0)
+
+        def fail(e):
+            w.alive = False
+            log.error("отчёт не собрался", exc_info=(type(e), e, e.__traceback__))
+            self._say(f"Отчёт не собрался: {err_text(e)}", f"журнал: {slog.LOG_PATH}", 30.0)
+
+        w.run(lambda: slog.build_report(prefs_now, status), done, fail)
+
+    def quit(self):
+        log.info("закрытие по меню")
+        self.stop_speech()
+        self.root.destroy()
+
+    # --- озвучка ответов на голосовые вопросы (мозг: /speak, Silero) ---
+    def _speaker(self):
+        if self.speaker is None:
+            from .speech import Speaker
+            from .voice import _Worker
+
+            self.speaker = Speaker(self._client(), _Worker(self.root), on_error=self._speech_failed,
+                                   after=self.root.after, after_cancel=self.root.after_cancel)
+        return self.speaker
+
+    # Ответ на голосовой вопрос читается потоком: speech_begin при отправке вопроса, speech_feed на каждый кусок
+    # ответа нейронки, speech_end в конце. Пёс начинает говорить с первого законченного предложения.
+    def speech_warm(self):
+        """Человек начал записывать вопрос: мозг тем временем загружает модель озвучки."""
+        if self.var_speak.get():
+            self._speaker().warm()
+
+    def speech_begin(self):
+        if self.var_speak.get():
+            self._speaker().begin(self.var_voice.get())
+
+    def speech_feed(self, text: str):
+        if self.var_speak.get() and self.speaker is not None:
+            self.speaker.feed(text)
+
+    def speech_end(self, full_text: str = ""):
+        if self.var_speak.get() and self.speaker is not None:
+            self.speaker.end(full_text)
+
+    def stop_speech(self):
+        """Оборвать речь: начался новый вопрос или запись (микрофон услышал бы пса)."""
+        if self.speaker is not None:
+            self.speaker.stop()
+
+    def toggle_speak(self):
+        if not self.var_speak.get():
+            self.stop_speech()
+        self.save_prefs()
+
+    def change_voice(self, voice: str):
+        """Выбор голоса в меню: сохраняем и сразу даём послушать."""
+        self.var_voice.set(voice)
+        self.save_prefs()
+        self._speaker().speak("Привет! Я Шерпа. Так звучит этот голос.", voice)
+
+    def _speech_failed(self, e):
+        if self.speech_warned:
+            return
+        from .voice import err_text
+
+        self.speech_warned = True
+        self._say(f"🔇 Озвучка не работает: {err_text(e)}", "выключить — в меню", 12.0)
 
     def toggle_roaming(self):
         self.roaming = self.var_roam.get()
@@ -300,7 +410,8 @@ class SherpaDesktopPet:
     def save_prefs(self):
         """Размер, галочки и диктовка — в sherpa-settings.json: при следующем запуске пёс такой же."""
         self.prefs.update({"scale": self.scale, "roaming": self.roaming, "sound": self.sound_on,
-                           "bubble": self.var_bubble.get()})
+                           "bubble": self.var_bubble.get(), "speak": self.var_speak.get(),
+                           "speak_voice": self.var_voice.get()})
         prefs.save(self.prefs)
 
     def _clamp_position(self):
@@ -516,6 +627,7 @@ class SherpaDesktopPet:
         def fail(e):
             w.alive = False
             self.updating = False
+            log.warning("не проверил обновления: %s", e)
             if manual:
                 self._say(f"Не проверил обновления: {e}", "", 10.0)
 
@@ -548,6 +660,7 @@ class SherpaDesktopPet:
             w.alive = False
             self.updating = False
             self.temp_override_until = 0.0
+            log.error("не обновился: %s", e, exc_info=(type(e), e, e.__traceback__))
             self._say(f"Не обновился: {e}", "", 30.0)
 
         w.run(work, done, fail)
@@ -860,17 +973,28 @@ def main():
     parser.add_argument("--screenshot-test", action="store_true", help="Exit after 0.8s for testing")
     args = parser.parse_args()
 
+    from . import log as slog
+
+    slog.setup()
+    slog.startup(prefs.load())
     global _MUTEX
     _MUTEX = acquire_single_instance_mutex()
     if not _MUTEX and not args.screenshot_test:
+        log.info("пёс уже запущен (мьютекс занят) — эта копия выходит")
         sys.exit(0)
 
-    pet = SherpaDesktopPet(scale=args.scale)
+    try:
+        pet = SherpaDesktopPet(scale=args.scale)
+    except Exception as e:  # noqa: BLE001 — без журнала под pythonw пёс просто «не появлялся»
+        log.critical("пёс не запустился", exc_info=(type(e), e, e.__traceback__))
+        raise
+    log.info("пёс запущен, размер %dx", pet.scale)
     if args.screenshot_test:
         pet.root.after(800, pet.root.destroy)
     else:
         pet.root.after(60_000, pet._auto_check_updates)  # через минуту после старта, не чаще раза в сутки
     pet.run()
+    log.info("главный цикл завершён")
 
 
 if __name__ == "__main__":

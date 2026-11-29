@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -16,6 +17,8 @@ import tkinter as tk
 from . import keyhook, paste, postprocess
 from .voice import MAX_REC_S, LiveUpload, Recorder, _Worker, err_text
 from .voice_ui import C, UI, UI_SB, CardWindow, LinkButton, Panel, PillButton, clipboard_keys
+
+log = logging.getLogger("sherpa.dictation")
 
 SHOW_AFTER_S = 0.25  # окошко не мигает от касаний Alt и Alt+Tab
 JOIN_S = 600  # следующая диктовка в то же окно без своего ввода между ними — через пробел
@@ -68,9 +71,27 @@ class Dictation:
         self.last_paste = None  # (hwnd, revision, время) прошлой вставки — для склейки через пробел
         self._paste_lock = threading.Lock()
         self._lost = 0
+        self._key_seen = False  # хук хоть раз получил нажатие
+        self._silent = False  # за период хук не получил ни одного нажатия — уже сказали в журнал
+        self._events_at_rearm = 0
         self.apply_prefs()
+        log.info("диктовка загружена: клавиша %s, режим %s, включена: %s, хук стоит: %s", self.spec.human(),
+                 self.trigger.mode, self.trigger.enabled, self.hook.ok)
         self._poll()
+        pet.root.after(3000, self._check_hook)
         pet.root.after(8000, self.check_rivals)
+
+    def status(self) -> str:
+        """Живое состояние для отчёта поддержки."""
+        h, t = self.hook, self.trigger
+        return (f"клавиша {self.spec.human()}, режим {t.mode}, включена {t.enabled}, хук стоит {h.ok}, "
+                f"нажатий хук видел {h.events}, ошибок в хуке {h.hook_errors}, состояние триггера {t.state}, "
+                f"идёт запись {self.job is not None}")
+
+    def _check_hook(self) -> None:
+        if self.trigger.enabled and not self.hook.ok:
+            log.error("диктовка включена, но хук клавиатуры не встал")
+            self.pet._say("Диктовка не слышит клавиатуру", "меню пса → «Отчёт для поддержки…» и пришлите файл", 20.0)
 
     @property
     def ok(self) -> bool:
@@ -104,6 +125,7 @@ class Dictation:
         self.worker.run(rival_running, self._on_rival, lambda e: None)
 
     def _on_rival(self, name: str | None) -> None:
+        log.info("соперник за клавишу: %s", name or "не найден")
         if name:
             self.pet._say(f"{name} тоже слушает левый Alt", "закрой его или назначь Шерпе другую клавишу: "
                                                              "меню → «Диктовка…»", 20.0)
@@ -114,7 +136,9 @@ class Dictation:
                 "confirm": self._confirm}
         try:
             while True:
-                acts[self.q.get_nowait()]()
+                act = self.q.get_nowait()
+                log.info("клавиша: %s", act)
+                acts[act]()
         except queue.Empty:
             pass
         job = self.job
@@ -133,12 +157,25 @@ class Dictation:
 
     def _watchdog(self) -> None:
         tr = self.trigger
+        if not self._key_seen and self.hook.events:
+            self._key_seen = True
+            log.info("хук получил первое нажатие клавиши в системе")
         if tr.state == "held" and tr.spec.solo:  # хук пропустил отпускание — видим по состоянию клавиши
             self._lost = 0 if keyhook.key_down_now(tr.spec.vk) else self._lost + 1
             if self._lost >= 4:
                 self._lost = 0
                 tr.release_lost(time.monotonic())
         elif tr.state == "idle" and self.job is None and time.monotonic() - self.hook.rearmed_at > self.hook.REARM_S:
+            n = self.hook.events
+            if n == self._events_at_rearm:  # две минуты тишины: либо никто не печатал, либо хук мёртв
+                if not self._silent:
+                    self._silent = True
+                    log.warning("хук не получил ни одного нажатия за %d с (всего за запуск: %d)", self.hook.REARM_S, n)
+            else:
+                if self._silent:
+                    log.info("хук снова получает нажатия")
+                self._silent = False
+            self._events_at_rearm = n
             self.hook.rearm()  # Windows могла тихо снять хук — ставим заново
             self.hook.rearmed_at = time.monotonic()
 
@@ -157,10 +194,12 @@ class Dictation:
             job.target = paste.Target()
             job.rec.start()
         except Exception as e:  # noqa: BLE001
+            log.error("запись не началась: %s", err_text(e), exc_info=(type(e), e, e.__traceback__))
             self.trigger.abort()
             self.indicator().done(err_text(e), ok=False, seconds=4)
             return
         self.job = job
+        log.info("запись пошла, окно: %s", paste.describe(job.target.hwnd))
         job.live = LiveUpload(self.client, job.rec,
                               lambda t, j=job: self.worker.post(lambda a: self._on_live(*a), (j, t)))
 
@@ -198,6 +237,7 @@ class Dictation:
         if job is None:
             return
         wav = job.rec.stop()
+        log.info("запись кончена: %.1f с, %d байт%s", time.monotonic() - job.t0, len(wav), ", спасение" if rescue else "")
         if time.monotonic() - job.t0 < MIN_REC_S:
             job.live.cancel()
             if self.ind is not None:
@@ -221,7 +261,10 @@ class Dictation:
             hwnd = job.target.hwnd
         name, title = paste.process_name(paste.window_pid(hwnd)), paste.window_title(hwnd)
         chat = postprocess.app_matches(p.get("dictation_chat_apps", ""), name, title)
-        text = postprocess.process(r.get("text") or "", options(p, chat))
+        raw = r.get("text") or ""
+        text = postprocess.process(raw, options(p, chat))
+        log.info("распознано %d знаков → после обработки %d; окно: %s%s", len(raw), len(text), paste.describe(hwnd),
+                 ", чат" if chat else "")
         if not text:
             return "empty", ""
         if rescue:
@@ -256,6 +299,7 @@ class Dictation:
 
     def _done(self, job: Job, res: tuple[str, str]) -> None:
         how, text = res
+        log.info("итог диктовки: %s", how)
         self._pose(None)
         if text:
             self.last_text = text
@@ -266,6 +310,7 @@ class Dictation:
         self.ind.done(msg[0], ok=msg[1], seconds=msg[2], job=job)
 
     def _error(self, job: Job, e: Exception) -> None:
+        log.error("диктовка не удалась: %s", err_text(e), exc_info=(type(e), e, e.__traceback__))
         self._pose(None)
         self.ind.done(err_text(e), ok=False, seconds=5, job=job)
 

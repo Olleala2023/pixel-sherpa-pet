@@ -64,6 +64,7 @@ def cfg(paths):
     # модель распознавания: несуществующие файлы
     c.gigaam_model = paths.root / "no" / "model.onnx"
     c.gigaam_tokens = paths.root / "no" / "tokens.txt"
+    c.tts_model = paths.root / "no" / "v5_ru.pt"  # настоящую модель озвучки тесты не грузят
     return c
 
 
@@ -91,8 +92,8 @@ def llm_calls(monkeypatch):
             raise state["ask_exc"]
         return state["answer"]
 
-    def fake_check(self, model, key):
-        state["check_calls"].append((model, key))
+    def fake_check(self, model, key, proxy=None):
+        state["check_calls"].append((model, key, proxy))
         return dict(state["check_res"])
 
     monkeypatch.setattr(Llm, "ask", fake_ask)

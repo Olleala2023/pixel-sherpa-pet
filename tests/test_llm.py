@@ -1,8 +1,5 @@
 """Llm: check, _price_cost, ask — только с фейками, без сети."""
-import io
 import json
-import urllib.error
-import urllib.request
 from types import SimpleNamespace
 
 import pytest
@@ -16,32 +13,21 @@ from brain.llm import Llm, NoApiKey
 PRICES = {"data": [{"id": "a/b", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]}
 
 
-class Resp(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        self.close()
-
-
-def fake_urlopen(prices=PRICES, key_code=200, models_exc=None):
+def fake_http_get(prices=PRICES, key_code=200, models_exc=None):
     calls = []
 
-    def _open(req, timeout=None):
-        url = req if isinstance(req, str) else req.full_url
-        calls.append(url)
+    def _get(url, *, headers=None, proxy=None, timeout=10.0):
+        calls.append({"url": url, "headers": headers or {}, "proxy": proxy})
         if url == llm_mod.PRICES_URL:
             if models_exc:
                 raise models_exc
-            return Resp(json.dumps(prices).encode())
+            return 200, json.dumps(prices).encode()
         if url == llm_mod.KEY_URL:
-            if key_code != 200:
-                raise urllib.error.HTTPError(url, key_code, "x", {}, None)
-            return Resp(b"{}")
+            return key_code, b"{}"
         raise AssertionError(url)
 
-    _open.calls = calls
-    return _open
+    _get.calls = calls
+    return _get
 
 
 @pytest.fixture
@@ -50,35 +36,35 @@ def llm():
 
 
 def test_price_cost(llm, monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen())
+    monkeypatch.setattr(llm_mod, "http_get", fake_http_get())
     assert llm._price_cost(1000, 500) == pytest.approx(0.002)
 
 
 def test_price_cost_unknown_model(monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen())
+    monkeypatch.setattr(llm_mod, "http_get", fake_http_get())
     assert Llm(Config(model="zzz"))._price_cost(1, 1) is None
 
 
 def test_price_cost_no_network(llm, monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen(models_exc=OSError("net")))
+    monkeypatch.setattr(llm_mod, "http_get", fake_http_get(models_exc=OSError("net")))
     assert llm._price_cost(1, 1) is None
 
 
 def test_check_all_ok(llm, monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen())
+    monkeypatch.setattr(llm_mod, "http_get", fake_http_get())
     assert llm.check("a/b", "key") == {"model_ok": True, "key_ok": True}
 
 
 def test_check_unknown_model_no_key(llm, monkeypatch):
-    f = fake_urlopen()
-    monkeypatch.setattr(urllib.request, "urlopen", f)
+    f = fake_http_get()
+    monkeypatch.setattr(llm_mod, "http_get", f)
     assert llm.check("x/y", None) == {"model_ok": False, "key_ok": None}
-    assert llm_mod.KEY_URL not in f.calls
+    assert llm_mod.KEY_URL not in [c["url"] for c in f.calls]
 
 
 @pytest.mark.parametrize("code,expected", [(401, False), (403, False), (500, None), (429, None)])
 def test_check_key_codes(llm, monkeypatch, code, expected):
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen(key_code=code))
+    monkeypatch.setattr(llm_mod, "http_get", fake_http_get(key_code=code))
     assert llm.check("a/b", "key")["key_ok"] is expected
 
 
@@ -86,22 +72,24 @@ def test_check_offline(llm, monkeypatch):
     def boom(*a, **k):
         raise OSError("offline")
 
-    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    monkeypatch.setattr(llm_mod, "http_get", boom)
     assert llm.check("a/b", "key") == {"model_ok": None, "key_ok": None}
 
 
 def test_check_sends_bearer(llm, monkeypatch):
-    seen = []
-
-    def _open(req, timeout=None):
-        if not isinstance(req, str) and req.full_url == llm_mod.KEY_URL:
-            seen.append(req.get_header("Authorization"))
-            return Resp(b"{}")
-        return Resp(json.dumps(PRICES).encode())
-
-    monkeypatch.setattr(urllib.request, "urlopen", _open)
+    f = fake_http_get()
+    monkeypatch.setattr(llm_mod, "http_get", f)
     llm.check("a/b", "sekret")
-    assert seen == ["Bearer sekret"]
+    key_calls = [c for c in f.calls if c["url"] == llm_mod.KEY_URL]
+    assert key_calls and key_calls[0]["headers"].get("Authorization") == "Bearer sekret"
+
+
+def test_check_passes_proxy(llm, monkeypatch):
+    f = fake_http_get()
+    monkeypatch.setattr(llm_mod, "http_get", f)
+    proxy = "socks5h://u:p@127.0.0.1:1080"
+    llm.check("a/b", "key", proxy=proxy)
+    assert {c["proxy"] for c in f.calls} == {proxy}
 
 
 # ---------- ask с фейковым агентом ----------
@@ -144,14 +132,14 @@ async def test_ask_uses_cost_from_response(llm, monkeypatch):
 
 async def test_ask_falls_back_to_price(llm, monkeypatch):
     monkeypatch.setattr(llm, "_get_agent", lambda: FakeAgent(None))
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen())
+    monkeypatch.setattr(llm_mod, "http_get", fake_http_get())
     a = await llm.ask("в", [])
     assert a.cost_usd == pytest.approx(100 * 1e-6 + 40 * 2e-6)
 
 
 async def test_ask_cost_none_when_no_price(llm, monkeypatch):
     monkeypatch.setattr(llm, "_get_agent", lambda: FakeAgent(None))
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen(models_exc=OSError()))
+    monkeypatch.setattr(llm_mod, "http_get", fake_http_get(models_exc=OSError()))
     assert (await llm.ask("в", [])).cost_usd is None
 
 

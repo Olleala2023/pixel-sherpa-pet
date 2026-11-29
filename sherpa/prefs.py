@@ -17,11 +17,14 @@ DEFAULTS = {"scale": 3, "roaming": True, "sound": True, "bubble": True,
             "dictation_rescue": True, "dictation_hold_through": False,
             # чаты: только в программах из списка (по имени программы или заголовку окна)
             "dictation_chat_apps": "telegram", "dictation_chat_enter": False, "dictation_chat_noperiod": False,
-            "dictation_chat_lower": False}
+            "dictation_chat_lower": False,
+            # озвучка ответов на голосовые вопросы (brain/tts.py, Silero) и голос
+            "speak": True, "speak_voice": "xenia"}
 MODES = ("hold", "toggle")
+VOICES = ("xenia", "eugene")  # голоса озвучки в меню; список голосов модели — brain/tts.py
 BOOLS = ("roaming", "sound", "bubble", "dictation", "dictation_clean", "dictation_commands", "dictation_symbols",
          "dictation_rescue", "dictation_hold_through", "dictation_chat_enter", "dictation_chat_noperiod",
-         "dictation_chat_lower")
+         "dictation_chat_lower", "speak")
 TEXTS = {"dictation_words": 20000, "dictation_chat_apps": 500}  # поле → предельная длина
 SCALES = (2, 3, 4, 5)
 
@@ -44,6 +47,8 @@ def load(path: Path | None = None) -> dict:
             out[k] = raw[k]
     if raw.get("dictation_mode") in MODES:
         out["dictation_mode"] = raw["dictation_mode"]
+    if raw.get("speak_voice") in VOICES:
+        out["speak_voice"] = raw["speak_voice"]
     if isinstance(raw.get("dictation_key"), str) and 0 < len(raw["dictation_key"]) <= 40:
         out["dictation_key"] = raw["dictation_key"]  # разбирает keyhook.safe_parse, ерунда → левый Alt
     return out

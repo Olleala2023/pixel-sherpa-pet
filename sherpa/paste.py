@@ -15,11 +15,14 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import time
 from ctypes import wintypes
 
 from .keyhook import MARK, key_input, send_keys
+
+log = logging.getLogger("sherpa.paste")
 
 CF_UNICODETEXT = 13
 GDI_FORMATS = {2, 3, 9, 14, 0x80, 0x81, 0x82, 0x83, 0x8E}  # не память, а объекты GDI — снимок не берём
@@ -200,6 +203,47 @@ def process_name(pid: int) -> str:
         k.CloseHandle(h)
 
 
+def process_elevated(pid: int) -> str:
+    """«да» / «нет» / «отказано» — окно с правами администратора не принимает ввод от обычной программы (UIPI).
+    Токен чужого повышенного процесса из обычного не прочитать: отказ в доступе сам и есть намёк на админа."""
+    if not pid:
+        return "?"
+    _, k = api()
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return "отказано"
+    try:
+        a = ctypes.WinDLL("advapi32", use_last_error=True)
+        a.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        a.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                          ctypes.POINTER(wintypes.DWORD)]
+        tok = wintypes.HANDLE()
+        if not a.OpenProcessToken(h, 0x8, ctypes.byref(tok)):  # TOKEN_QUERY
+            return "отказано"
+        try:
+            elev, n = wintypes.DWORD(), wintypes.DWORD()
+            if not a.GetTokenInformation(tok, 20, ctypes.byref(elev), 4, ctypes.byref(n)):  # TokenElevation
+                return "?"
+            return "да" if elev.value else "нет"
+        finally:
+            k.CloseHandle(tok)
+    except (OSError, AttributeError):
+        return "?"
+    finally:
+        k.CloseHandle(h)
+
+
+def describe(hwnd) -> str:
+    """Окно для журнала: программа, класс, права. Заголовок не пишем — в нём бывает личное."""
+    try:
+        if not hwnd:
+            return "окна нет"
+        pid = window_pid(hwnd)
+        return f"{process_name(pid) or '?'} (класс {window_class(hwnd)}, pid {pid}, админ: {process_elevated(pid)})"
+    except Exception as e:  # noqa: BLE001 — журнал не должен ронять вставку
+        return f"не описать: {e}"
+
+
 def foreground():
     return api()[0].GetForegroundWindow()
 
@@ -253,6 +297,8 @@ def send_ctrl_v(hwnd) -> bool:
         ev.append(key_input(VK_CONTROL, True, sc(VK_CONTROL)))
     sent = send_keys(u, ev)
     if sent != len(ev):  # окно выше по правам (админ) не принимает ввод: отпускаем то, что нажали
+        log.warning("Ctrl+V не ушёл: SendInput принял %d из %d, код ошибки %d, окно: %s", sent, len(ev),
+                    ctypes.get_last_error(), describe(hwnd))
         send_keys(u, [e for e in ev if e.u.ki.dwFlags & 0x2])
         return False
     return True
@@ -292,15 +338,18 @@ def paste(text: str, target: Target | None = None, restore_clipboard: bool = Tru
     if restore_clipboard:
         try:
             snap = snapshot()
-        except OSError:
+        except OSError as e:
+            log.warning("старый буфер не снят: %s", e)
             snap = None
     if not wait_modifiers():
+        log.warning("Shift/Alt/Win не отпущены за 3 с — текст оставлен в буфере")
         set_text(text, private=False)
         return "copied"
     hwnd = foreground()
     if is_shell(hwnd) and target is not None and _bring_back(target.hwnd, target.pid):
         hwnd = foreground()
     if is_shell(hwnd):
+        log.info("впереди рабочий стол/панель задач (%s) — текст оставлен в буфере", describe(hwnd))
         set_text(text, private=False)  # останется для Ctrl+V вручную — пусть будет и в журнале
         return "copied"
     seq = set_text(text)
@@ -315,8 +364,8 @@ def paste(text: str, target: Target | None = None, restore_clipboard: bool = Tru
         if u.GetClipboardSequenceNumber() == seq:  # за это время никто не скопировал своё
             try:
                 restore(snap)
-            except OSError:
-                pass
+            except OSError as e:
+                log.warning("старый буфер не вернулся: %s", e)
     return "pasted"
 
 

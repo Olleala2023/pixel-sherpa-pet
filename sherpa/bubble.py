@@ -77,6 +77,7 @@ class Bubble(tk.Toplevel):
         self.last_answer = ""
         self.last_at = 0.0
         self.stt_meta: dict = {}
+        self.voice_q = False  # текущий вопрос задан голосом — ответ озвучиваем
         self.partial = ""
         self.streaming = False
         self.flush_job = None
@@ -328,6 +329,8 @@ class Bubble(tk.Toplevel):
         """attach — сразу приложить текст из буфера (пункт меню «Спросить про скопированное»)."""
         if time.monotonic() - self.last_at > SESSION_TTL:
             self.session_id, self.turns = None, []
+        self.pet.stop_speech()  # микрофон не должен услышать пса
+        self.pet.speech_warm()  # пока человек говорит, мозг грузит модель озвучки
         try:
             self.rec.start()
         except Exception as e:  # noqa: BLE001
@@ -437,6 +440,10 @@ class Bubble(tk.Toplevel):
 
     def _ask(self, question: str, meta: dict | None = None) -> None:
         self.busy = True
+        self.voice_q = bool((meta or {}).get("audio_id"))
+        self.pet.stop_speech()
+        if self.voice_q:
+            self.pet.speech_begin()  # ответ пойдёт в озвучку по мере того, как нейронка его пишет
         attach, self.attach = self.attach, None
         self.attach_lost = False
         shown = f"{question}  [+ буфер, {len(attach)} зн.]" if attach else question
@@ -463,6 +470,8 @@ class Bubble(tk.Toplevel):
     def _on_delta(self, t: str) -> None:
         if not self.streaming:
             return
+        if self.voice_q:
+            self.pet.speech_feed(t)
         self.partial += t
         if self.flush_job is None:
             self.flush_job = self.after(150, self._flush)
@@ -496,6 +505,8 @@ class Bubble(tk.Toplevel):
         # время на чтение: ~15 знаков в секунду, но не меньше 8 и не больше 45 с
         self._schedule_hide(min(45.0, max(8.0, 4.0 + len(self.last_answer) / 15)))
         self.pet.handle_actions(r.get("actions"))
+        if self.voice_q:
+            self.pet.speech_end(self.last_answer)
 
     def say(self, text: str, hint: str = "", seconds: float = 60.0, action=None) -> bool:
         """Уведомление от пса (напоминание, перезапуск мозга, обновление). action — (иконка, подпись, функция)
@@ -508,10 +519,11 @@ class Bubble(tk.Toplevel):
 
     def _error(self, e: Exception | None, text: str | None = None) -> None:
         self.busy = False
+        self.pet.stop_speech()  # ответ оборвался — недочитанное не нужно
         if self.turns and not self.turns[-1][1]:
             self.turns.pop()
         self._pose(None)
-        self._show("error", text or err_text(e), "двойной щелчок по мне — ещё раз", error=True)
+        self._show("error",text or err_text(e), "двойной щелчок по мне — ещё раз", error=True)
         self._schedule_hide(10.0)
 
     # --- кнопки ответа ---

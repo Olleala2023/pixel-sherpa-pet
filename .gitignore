@@ -7,6 +7,9 @@ sherpa-state.txt
 sherpa-update.json
 # размер и галочки меню пса
 sherpa-settings.json
+# журнал пса и отчёты для поддержки (sherpa/log.py)
+sherpa-pet.log*
+sherpa-report-*.zip
 __pycache__/
 *.pyc
 .venv/
@@ -15,6 +18,7 @@ __pycache__/
 brain/data/
 brain/config.toml
 brain/models/gigaam-v3-e2e/
+brain/models/silero/
 
 # личное
 tools/test-audio/

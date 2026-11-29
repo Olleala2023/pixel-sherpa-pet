@@ -1,0 +1,4 @@
+# Озвучка ответов (brain/tts.py, Silero v5). Необязательно: без этого пёс просто молчит.
+# Модель: python tools/download_tts.py
+torch
+num2words

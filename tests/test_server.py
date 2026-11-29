@@ -305,7 +305,7 @@ def test_post_settings_ok(client, llm_calls, fake_keystore, paths):
     assert j["model"] == "vendor/model" and j["key_hint"] == "…7777" and j["checked"]["key_ok"] is True
     assert key not in r.text
     assert fake_keystore.store[("Sherpa brain", "openrouter")] == key
-    assert llm_calls["check_calls"] == [("vendor/model", key)]
+    assert llm_calls["check_calls"] == [("vendor/model", key, None)]
     assert 'model = "vendor/model"' in paths.config.read_text(encoding="utf-8")
     assert 'provider = "openrouter"' in paths.config.read_text(encoding="utf-8")
     assert client.cfg.model == "vendor/model"
@@ -321,7 +321,7 @@ def test_post_settings_resets_llm_agent(client):
 def test_post_settings_without_key_keeps_old_and_checks_it(client, llm_calls, fake_keystore):
     keystore.set_key("openrouter", "old-key-old-key-1")
     client.post("/settings", json={"model": "a/b"})
-    assert llm_calls["check_calls"] == [("a/b", "old-key-old-key-1")]
+    assert llm_calls["check_calls"] == [("a/b", "old-key-old-key-1", None)]
     assert fake_keystore.store[("Sherpa brain", "openrouter")] == "old-key-old-key-1"
 
 
@@ -329,7 +329,7 @@ def test_post_settings_clear_key(client, fake_keystore, llm_calls):
     keystore.set_key("openrouter", "old-key-old-key-1")
     r = client.post("/settings", json={"model": "a/b", "clear_key": True})
     assert r.status_code == 200 and fake_keystore.store == {}
-    assert llm_calls["check_calls"] == [("a/b", None)]
+    assert llm_calls["check_calls"] == [("a/b", None, None)]
 
 
 def test_settings_check_does_not_save(client, fake_keystore, paths):
@@ -339,6 +339,50 @@ def test_settings_check_does_not_save(client, fake_keystore, paths):
     assert r.json() == {"model_ok": True, "key_ok": True, "has_key": True}
     assert fake_keystore.store == {} and paths.config.read_text(encoding="utf-8") == before
     assert client.post("/settings/check", json={"model": "x/y"}).json()["has_key"] is False
+
+
+def test_get_settings_masks_proxy(client, fake_keystore):
+    assert client.get("/settings").json()["proxy_hint"] is None
+    url = "socks5h://user:secret@100.1.2.3:10808"
+    keystore.set_proxy(url)
+    r = client.get("/settings")
+    j = r.json()
+    assert j["proxy_hint"] == "socks5h://***@100.1.2.3:10808"
+    assert "secret" not in r.text and "user" not in r.text
+
+
+def test_post_settings_proxy_ok(client, llm_calls, fake_keystore):
+    url = "socks5h://u:p@10.0.0.1:1080"
+    r = client.post("/settings", json={"model": "a/b", "api_key": "k" * 20, "proxy": f" {url} "})
+    assert r.status_code == 200
+    j = r.json()
+    assert j["proxy_hint"] == "socks5h://***@10.0.0.1:1080"
+    assert url not in r.text and "u:p@" not in r.text
+    assert fake_keystore.store[("Sherpa brain", "openrouter_proxy")] == url
+    assert llm_calls["check_calls"][-1] == ("a/b", "k" * 20, url)
+
+
+def test_post_settings_bad_proxy(client, llm_calls, fake_keystore):
+    r = client.post("/settings", json={"model": "a/b", "proxy": "not-a-proxy"})
+    assert r.status_code == 400 and r.json()["error"] == "bad_proxy"
+    assert "openrouter_proxy" not in {k[1] for k in fake_keystore.store}
+    assert llm_calls["check_calls"] == []
+
+
+def test_post_settings_clear_proxy(client, llm_calls, fake_keystore):
+    keystore.set_proxy("socks5h://u:p@1.2.3.4:1080")
+    r = client.post("/settings", json={"model": "a/b", "clear_proxy": True})
+    assert r.status_code == 200 and r.json()["proxy_hint"] is None
+    assert ("Sherpa brain", "openrouter_proxy") not in fake_keystore.store
+    assert llm_calls["check_calls"][-1][2] is None
+
+
+def test_settings_check_uses_proxy_without_saving(client, llm_calls, fake_keystore):
+    url = "socks5h://u:p@9.9.9.9:1080"
+    r = client.post("/settings/check", json={"model": "x/y", "api_key": "k" * 20, "proxy": url})
+    assert r.status_code == 200
+    assert llm_calls["check_calls"][-1] == ("x/y", "k" * 20, url)
+    assert fake_keystore.store == {}
 
 
 # ---------- /history, /stats ----------
