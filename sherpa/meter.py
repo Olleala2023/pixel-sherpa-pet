@@ -153,6 +153,7 @@ class Indicator(tk.Toplevel):
         self.configure(bg=PLATE_KEY)
         self.wm_attributes("-transparentcolor", PLATE_KEY)
         self.attributes("-alpha", 0.0)
+        self.attributes("-topmost", True)  # Tk сам помнит «поверх всех»: голый Win32-флаг он может сбросить
         self.geometry(f"{self.W}x{self.BAR_H}+-10000+-10000")
         self.cv = tk.Canvas(self, bg=PLATE_KEY, highlightthickness=0, bd=0, width=self.W, height=self.BAR_H)
         self.cv.pack(fill="both", expand=True)
@@ -175,6 +176,7 @@ class Indicator(tk.Toplevel):
         self.job = None
         self.hide_job = None
         self.h = 0
+        self.ticks = 0
         self.update_idletasks()
         self._styles()
         self.deiconify()
@@ -306,6 +308,9 @@ class Indicator(tk.Toplevel):
             self.hide_job = None
 
     def _tick(self) -> None:
+        self.ticks += 1
+        if self.ticks % 15 == 0 and self.mode in ("rec", "busy"):
+            self._topmost()  # другие окна «поверх всех» (в т.ч. свои) могли встать выше — поднимаем снова
         if self.mode == "rec":
             self.bars.push(self.level.feed(self.reader.read()) if self.reader else 0.0)
             sec = time.monotonic() - self.t0
