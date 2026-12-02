@@ -211,6 +211,7 @@ class SherpaDesktopPet:
         self.reminders: list[dict] = []  # {"at": time.time(), "text", "job"} — ставит нейронка (brain/tools.py)
         self.restarting = False
         self.updating = False
+        self.installing = False  # идёт проверка установки или доставка недостающего (selfcheck.py)
         self.speaker = None  # озвучка ответов (speech.py), создаётся при первой надобности
         self.speech_warned = False  # про поломку озвучки говорим один раз за запуск
         try:
@@ -278,6 +279,7 @@ class SherpaDesktopPet:
         self.menu.add_cascade(label="Напоминания", menu=self.reminders_menu)
         self.menu.add_command(label="Перезапустить мозг", command=self.restart_brain)
         self.menu.add_command(label="Проверить обновления", command=self.check_updates)
+        self.menu.add_command(label="Проверить установку", command=self.check_install)
         self.menu.add_command(label="Отчёт для поддержки…", command=self.make_report)
         self.menu.add_separator()
         # галочки показывают, что включено сейчас
@@ -665,6 +667,89 @@ class SherpaDesktopPet:
 
         w.run(work, done, fail)
 
+    # --- проверка установки (selfcheck.py): всё ли на месте, и кнопка «Установить» на недостающее ---
+    def check_install(self, manual: bool = True):
+        """manual=False — тихая проверка при запуске: облачко только если есть недостающее и его ещё не предлагали."""
+        if self.installing:
+            return
+        from . import selfcheck
+        from .voice import _Worker
+
+        self.installing = True
+        if manual:
+            self._say("Проверяю установку…", "", 30.0)
+        w = _Worker(self.root)
+        speak = bool(self.prefs.get("speak", True))
+
+        def done(problems):
+            w.alive = False
+            self.installing = False
+            if not problems:
+                if manual:
+                    self._say("Всё на месте ✓", "пакеты, распознавание речи и озвучка", 5.0)
+                return
+            if not manual and selfcheck.already_shown(problems):
+                return  # это уже предлагали — не надоедаем при каждом запуске
+            text, hint = selfcheck.describe(problems)
+            if self._say(text, hint, 120.0, action=("", "Установить", lambda: self.fix_install(problems))):
+                selfcheck.mark_shown(problems)
+            # облачко занято разговором — не отмечаем, предложим при следующей проверке
+
+        def fail(e):
+            w.alive = False
+            self.installing = False
+            log.warning("не проверил установку: %s", e)
+            if manual:
+                self._say(f"Не проверил установку: {e}", "", 10.0)
+
+        w.run(lambda: selfcheck.find_problems(speak=speak), done, fail)
+
+    def fix_install(self, problems):
+        if self.installing:
+            return
+        from . import selfcheck
+        from .voice import _Worker
+
+        self.installing = True
+        self._say("Докладываю недостающее…", "это может занять несколько минут", 1800.0)
+        self.hold_pose("think", 1800.0)
+        w = _Worker(self.root)
+
+        def work():
+            restart = selfcheck.run_steps(problems, on_step=lambda p: w.post(self._say_installing, p))
+            try:  # мозг видел старый набор пакетов и моделей: гасим, пёс поднимет его при первом вопросе
+                self._client().stop()
+            except Exception:  # noqa: BLE001
+                pass
+            return restart
+
+        def done(restart):
+            w.alive = False
+            self.installing = False
+            self.temp_override_until = 0.0
+            log.info("установка недостающего: %s", ", ".join(p.key for p in problems))
+            if restart:  # новые пакеты видны только свежему процессу
+                self._say("Готово! Перезапускаюсь…", "", 10.0)
+                self.root.after(1200, self.relaunch)
+            else:
+                self.hold_pose("wave", 2.0)
+                self._say("Готово ✓", "новое подхвачено", 6.0)
+
+        def fail(e):
+            w.alive = False
+            self.installing = False
+            self.temp_override_until = 0.0
+            log.error("не доставил недостающее: %s", e, exc_info=(type(e), e, e.__traceback__))
+            self._say(f"Не получилось: {e}", "меню → «Проверить установку» — повторить", 30.0)
+
+        w.run(work, done, fail)
+
+    def _say_installing(self, p):
+        self._say(f"Ставлю: {p.title}…", "не закрывайте пса, это несколько минут", 1800.0)
+
+    def _auto_check_install(self):
+        self.check_install(manual=False)
+
     def relaunch(self):
         """Запускает свежую копию пса и закрывает эту: мьютекс отпускаем заранее, иначе новая сразу выйдет."""
         import subprocess
@@ -992,6 +1077,7 @@ def main():
     if args.screenshot_test:
         pet.root.after(800, pet.root.destroy)
     else:
+        pet.root.after(25_000, pet._auto_check_install)  # после обновления пёс перезапускается — проверим, всё ли на месте
         pet.root.after(60_000, pet._auto_check_updates)  # через минуту после старта, не чаще раза в сутки
     pet.run()
     log.info("главный цикл завершён")

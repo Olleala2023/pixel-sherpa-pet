@@ -37,6 +37,7 @@ python -m sherpa.sprites                         # пересобрать кад
 - Ключ API никогда не отдаётся целиком: `/settings` возвращает только маску (`key_hint`), пустое поле при сохранении = ключ не меняется; сохранённый ключ важнее `OPENROUTER_API_KEY`.
 - Журнал пса — `sherpa/log.py`: `sherpa-pet.log` в корне (логгер `sherpa`, подлоггеры `sherpa.keyhook/dictation/paste/voice/pet`; вращается), необработанные исключения (в т.ч. потоков и Tk) попадают туда же, пункт меню «Отчёт для поддержки…» собирает zip (`build_report`). В журнал не писать распознанный текст, заголовки окон и нажатые клавиши — только имя программы, длины, коды ошибок. Хук не логирует из колбэка, кроме первых трёх исключений: работа с файлом там замедлила бы клавиатуру.
 - `updater.py`: обновление через `git pull` (если клон чистый, на `main`) или ZIP поверх файлов; список `PROTECTED` — что обновление никогда не трогает (`.venv`, `brain/data`, `brain/config.toml`, модель речи и т.п.). Новые пользовательские файлы данных добавлять туда и в `.gitignore`.
+- `selfcheck.py`: проверка установки (пакеты из `requirements.txt`, модель GigaAM, озвучка = torch + num2words + модель Silero). `find_problems()` отдаёт `Problem` со списком шагов-команд Python, `run_steps()` их выполняет; пёс зовёт из `pet.check_install` (меню «Проверить установку» и тихо через 25 с после старта — после обновления пёс перезапускается, значит проверка идёт сама) и показывает облачко с кнопкой «Установить». Автоматически один и тот же набор предлагается один раз (`sherpa-selfcheck.json`). Новая обязательная зависимость или модель — добавить проверку сюда.
 
 Протокол пёс ↔ мозг и схема БД подробно: `docs/голосовая-справка-ТЗ.md`. Карта проекта — `docs/голосовая-справка.canvas` (Obsidian).
 
@@ -46,4 +47,4 @@ python -m sherpa.sprites                         # пересобрать кад
 
 ## Не в git
 
-`brain/data/` (БД, аудио, лог), `brain/config.toml`, `brain/models/gigaam-v3-e2e/` (скачивает `tools/download_model.py`), `sherpa-settings.json`, `sherpa-pet.log*`, `sherpa-update.json`, `.sherpa-version`, `sherpa-state.txt`, `references/*/`.
+`brain/data/` (БД, аудио, лог), `brain/config.toml`, `brain/models/gigaam-v3-e2e/` (скачивает `tools/download_model.py`), `sherpa-settings.json`, `sherpa-pet.log*`, `sherpa-update.json`, `sherpa-selfcheck.json`, `.sherpa-version`, `sherpa-state.txt`, `references/*/`.

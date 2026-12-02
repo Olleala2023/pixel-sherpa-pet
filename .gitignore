@@ -5,6 +5,8 @@ sherpa-state.txt
 # обновление: какая версия стоит (установка из ZIP) и когда проверяли
 .sherpa-version
 sherpa-update.json
+# проверка установки: какой набор находок уже показывали (sherpa/selfcheck.py)
+sherpa-selfcheck.json
 # размер и галочки меню пса
 sherpa-settings.json
 # журнал пса и отчёты для поддержки (sherpa/log.py)

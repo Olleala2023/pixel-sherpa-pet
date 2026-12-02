@@ -37,7 +37,7 @@ UA = "sherpa-pet-updater"
 # что обновление ZIP не перезаписывает, даже если такое окажется в архиве
 PROTECTED = (".venv", ".git", "brain/data", "brain/config.toml", "brain/models/gigaam-v3-e2e", "brain/models/silero",
              VERSION_FILE,
-             STATE_FILE, "sherpa-state.txt", "sherpa-settings.json", "sherpa-pet.log", "sherpa-pet.log.1", "sherpa-pet.log.2")
+             STATE_FILE, "sherpa-selfcheck.json", "sherpa-state.txt", "sherpa-settings.json", "sherpa-pet.log", "sherpa-pet.log.1", "sherpa-pet.log.2")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -89,11 +89,16 @@ def _get(url: str, timeout: float = 20) -> bytes:
         raise UpdateError(f"Нет связи с GitHub: {getattr(e, 'reason', e)}") from None
 
 
-def install_requirements(root: Path = ROOT) -> None:
-    """pip install -r requirements.txt тем же Python, что и пёс (python.exe рядом с pythonw.exe)."""
+def python_exe() -> Path:
+    """Тот же Python, что и у пса, но консольный: python.exe рядом с pythonw.exe (вывод pip и скриптов нужен нам)."""
     exe = Path(sys.executable)
     py = exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe
-    r = subprocess.run([str(py if py.exists() else exe), "-m", "pip", "install", "-q", "-r",
+    return py if py.exists() else exe
+
+
+def install_requirements(root: Path = ROOT) -> None:
+    """pip install -r requirements.txt тем же Python, что и пёс (python.exe рядом с pythonw.exe)."""
+    r = subprocess.run([str(python_exe()), "-m", "pip", "install", "-q", "-r",
                         str(root / "requirements.txt")], capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=900, creationflags=NO_WINDOW)
     if r.returncode != 0:
