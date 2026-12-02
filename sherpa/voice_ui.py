@@ -658,7 +658,7 @@ class VoiceWindow(CardWindow):
             self.mic.redraw()
             return
         sec = self.rec.elapsed()
-        self.set_subtitle(f"Слушаю · {int(sec) // 60}:{int(sec) % 60:02d} из 1:00")
+        self.set_subtitle(f"Слушаю · {int(sec) // 60}:{int(sec) % 60:02d} из {MAX_REC_S // 60}:{MAX_REC_S % 60:02d}")
         self.mic.pulse_phase = (sec / 1.4) % 1.0
         self.mic.redraw()
         if sec >= MAX_REC_S:

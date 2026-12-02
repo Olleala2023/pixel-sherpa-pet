@@ -35,7 +35,7 @@ max_dialog_pairs = 6
 stt_idle_unload_s = 300
 brain_idle_exit_s = 3600
 audio_keep = 50
-max_audio_s = 60
+max_audio_s = 180
 tools = true   # нейронке можно звать инструменты: время, счёт, напоминание, буфер обмена, файлы
 web_search = true        # поиск в интернете через OpenRouter (платно, сверх токенов) и чтение страницы по ссылке
 web_engine = "parallel"  # движок поиска OpenRouter: parallel, exa, perplexity, firecrawl, auto
@@ -86,7 +86,7 @@ class Config:
     stt_idle_unload_s: float = 300
     brain_idle_exit_s: float = 3600
     audio_keep: int = 50
-    max_audio_s: float = 60
+    max_audio_s: float = 180
     tools: bool = True
     web_search: bool = True
     web_engine: str = "parallel"

@@ -25,7 +25,7 @@ log = logging.getLogger("sherpa.voice")
 PROJECT_DIR = Path(__file__).resolve().parent.parent  # корень проекта
 BRAIN_CONFIG = PROJECT_DIR / "brain" / "config.toml"
 SR = 16000
-MAX_REC_S = 60
+MAX_REC_S = 180
 FONT = ("Segoe UI", 10)
 # что пишет пёс, пока нейронка зовёт инструмент (имена — brain/tools.py)
 TOOL_LABELS = {

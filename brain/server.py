@@ -27,7 +27,7 @@ from .config import AUDIO_DIR, DB_PATH, DEFAULT_MODELS, DEFAULT_SYSTEM_PROMPT, P
 from .db import Db
 
 log = logging.getLogger("brain.server")
-MAX_BODY = 4 * 1024 * 1024
+MAX_BODY = 8 * 1024 * 1024  # 180 с WAV PCM16 16 кГц ≈ 5,8 МБ
 LIVE_TTL_S = 120  # живая запись без новых порций дольше — брошена
 
 
@@ -239,7 +239,7 @@ def create_app(cfg: Config) -> FastAPI:
         brain.touch()
         body = await request.body()
         if len(body) > MAX_BODY:
-            raise ApiError(413, "audio_too_long", "Запись слишком большая (больше 4 МБ).")
+            raise ApiError(413, "audio_too_long", "Запись слишком большая (больше 8 МБ).")
         try:
             x = stt_mod.decode_wav(body)
         except stt_mod.BadAudio as e:
